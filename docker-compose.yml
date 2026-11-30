@@ -1,0 +1,14 @@
+services:
+  fiber-nodes-monit:
+    build: .
+    image: fiber-nodes-monit
+    container_name: fiber-nodes-monit
+    ports:
+      - "4173:4173"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 4173
+    extra_hosts:
+      # 让容器里能用 host.docker.internal 访问本机 Fiber / CKB RPC
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

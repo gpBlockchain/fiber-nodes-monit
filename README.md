@@ -140,6 +140,24 @@ npm start
 npm run preview
 ```
 
+## Docker 一键启动
+
+本机装好 Docker（需带 Compose）后，在**仓库根目录**执行：
+
+```bash
+docker compose up -d
+```
+
+第一次启动会先构建镜像，完成后浏览器打开 `http://127.0.0.1:4173` 即可。节点 RPC URL 和 token 仍然只保存在浏览器 localStorage 里，不进镜像，也不用单独准备配置文件。
+
+监控本机上的 Fiber 节点时，RPC URL 不要填 `http://127.0.0.1:8227`（在容器里会指向容器自己）。请改成 `http://host.docker.internal:8227`。公网或局域网里的节点，直接填原来的 http(s) 地址即可。
+
+停止服务：
+
+```bash
+docker compose down
+```
+
 ## 如何添加监控节点
 
 1. 打开应用页面，左侧点击「添加监控节点」
