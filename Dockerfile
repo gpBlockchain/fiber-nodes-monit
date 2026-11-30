@@ -8,8 +8,9 @@ RUN npm run build
 FROM node:24-alpine
 WORKDIR /app
 RUN npm install -g tsx
-COPY server/ server/
-COPY --from=build /app/dist dist/
+COPY --chown=node:node server/ server/
+COPY --chown=node:node --from=build /app/dist dist/
+USER node
 ENV HOST=0.0.0.0
 ENV PORT=4173
 EXPOSE 4173
