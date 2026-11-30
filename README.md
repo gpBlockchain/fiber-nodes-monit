@@ -145,10 +145,17 @@ npm run preview
 本机装好 Docker（需带 Compose）后，在**仓库根目录**执行：
 
 ```bash
-docker compose up -d
+docker compose up -d --build
 ```
 
-第一次启动会先构建镜像，完成后浏览器打开 `http://127.0.0.1:4173` 即可。节点 RPC URL 和 token 仍然只保存在浏览器 localStorage 里，不进镜像，也不用单独准备配置文件。
+完成后浏览器打开 `http://127.0.0.1:4173` 即可。加 `--build` 是为了按当前仓库里的 Dockerfile 重新构建，避免误用本机已有的同名镜像。节点 RPC URL 和 token 仍然只保存在浏览器 localStorage 里，不进镜像，也不用单独准备配置文件。
+
+如果之前启动失败、容器在反复重启，先停掉再重新构建：
+
+```bash
+docker compose down
+docker compose up -d --build
+```
 
 监控本机上的 Fiber 节点时，RPC URL 不要填 `http://127.0.0.1:8227`（在容器里会指向容器自己）。请改成 `http://host.docker.internal:8227`。公网或局域网里的节点，直接填原来的 http(s) 地址即可。
 

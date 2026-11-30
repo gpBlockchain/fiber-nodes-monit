@@ -2,7 +2,12 @@ services:
   fiber-nodes-monit:
     build: .
     image: fiber-nodes-monit
+    # Always build from this repo's Dockerfile so a leftover image with the
+    # same name (for example one that runs `npm start` without package.json)
+    # is not reused by `docker compose up`.
+    pull_policy: build
     container_name: fiber-nodes-monit
+    command: ["tsx", "server/prod.ts"]
     ports:
       - "4173:4173"
     environment:
