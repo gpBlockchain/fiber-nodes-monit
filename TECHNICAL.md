@@ -138,6 +138,14 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
 - `traceCommitmentSettlement` 既接受网页 RPC URL，也接受 CLI 注入的 CKB 调用函数。CLI 对同链同一 funding outpoint 仅追踪一次。精确支付查询保留命中通道及其引用通道的全部 TLC 用于检查唯一性，报告只输出指定支付组。判定和筛选共用 `buildTlcMonitorData`、`matchesPaymentFilter` 和 `settlementOutcome`。
 - `npm test` 同时运行风险判定单元测试和本地模拟 RPC 的 CLI 子进程测试。
 
+### GitHub Actions 与 Discord
+
+[巡检工作流](.github/workflows/fiber-tlc-inspection.yml) 每 4 小时运行一次，也可手动触发。[配置方法](README.md#github-actions-巡检与-discord-通知)中列出节点与 Webhook 的 Secret 名称。安装依赖时不注入这些值。巡检步骤只接收节点和 CKB 配置，保留 `check` 的退出码，将 JSON 写到 `RUNNER_TEMP` 下的私有临时文件。工作流不上传原始报告。
+
+通知步骤使用 `!cancelled()`，巡检返回非零退出码后仍执行。Node.js 24 直接运行 `cli/discord.ts`，读取并删除报告。只有退出码为 0、报告完整且没有风险或缺失项才发送正常消息。巡检失败会让作业保持失败状态，通知失败本身也会导致作业失败。
+
+消息使用网页的中文判定文本。发送前过滤节点名、校验哈希和通道 ID，只引用允许的 RPC 错误类别。[Discord Webhook](https://docs.discord.com/developers/resources/webhook#execute-webhook) 使用 `wait=true` 等待确认，正常摘要禁用所有提醒，异常时通过 [allowed_mentions](https://docs.discord.com/developers/resources/message#allowed-mentions-object) 只允许目标用户。遇到 HTTP 429 且服务端要求等待不超过 30 秒时重试一次。
+
 ### src/lib/tlcMonitor.ts
 
 TLC 监控的数据模型与判定逻辑（纯函数，无 React 依赖）：

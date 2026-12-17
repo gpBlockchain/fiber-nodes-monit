@@ -88,8 +88,9 @@
 
 ```text
 fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
+├─ .github/workflows/fiber-tlc-inspection.yml  # 每 4 小时巡检并通知 Discord
 ├─ fiber-monitor          # Agent CLI 入口
-├─ cli/                   # 参数、只读 RPC 和 JSON 报告
+├─ cli/                   # 参数、只读 RPC、JSON 报告和 Discord 通知
 ├─ server/
 │  ├─ dev.ts          # 开发环境入口（npm run dev）
 │  ├─ prod.ts         # 生产环境入口（npm start）
@@ -116,6 +117,30 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 └─ package.json
 ```
 
+## GitHub Actions 巡检与 Discord 通知
+
+[Fiber TLC 巡检](.github/workflows/fiber-tlc-inspection.yml) 每 4 小时运行一次 `./fiber-monitor check`。北京时间计划在 00:17、04:17、08:17、12:17、16:17、20:17 启动，每次发一条消息。工作流进入默认分支后，[GitHub Actions 定时触发](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)才会生效。队列繁忙时可能延迟。
+
+1. 进入 **Settings → Secrets and variables → Actions → New repository secret**，添加 `DISCORD_WEBHOOK_URL`，值为目标频道的完整 Discord Webhook URL。
+2. 将每组只读令牌单独存入 `FIBER_NODE_TOKEN_1`、`FIBER_NODE_TOKEN_2`、`FIBER_NODE_TOKEN_3`，只需添加实际使用的 Secret。再将以下格式的节点清单存入 `FIBER_NODES_JSON`。同组节点可引用相同的 `tokenEnv`，免认证节点可省略该字段。节点名会出现在 Discord 中，请使用方便辨认的别名。
+
+```json
+[
+  { "name": "relay-a", "rpcUrl": "https://relay-a.example.org", "tokenEnv": "FIBER_NODE_TOKEN_1" },
+  { "name": "relay-b", "rpcUrl": "https://relay-b.example.org", "tokenEnv": "FIBER_NODE_TOKEN_2" }
+]
+```
+
+3. 单节点也可改用 `FIBER_RPC_URL` 和可选的 `FIBER_RPC_TOKEN`，与 `FIBER_NODES_JSON` 二选一。主网和测试网默认使用公共 CKB RPC。自定义链可加 `FIBER_CKB_RPC_URL`，此时所有待核对通道须属于同一条链。
+4. 在 **Actions → Fiber TLC 巡检 → Run workflow** 选择默认分支，手动运行一次，核对 Discord 消息。GitHub 托管 runner 的 `127.0.0.1` 指向 runner 自身。内网节点需要让 runner 能访问其 RPC。
+
+工作流通过步骤级 `env` 注入 [Actions Secrets](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)。请使用 HTTPS 或受保护的内网连接。不要将令牌或 Webhook 写入仓库。`FIBER_NODES_JSON` 只允许引用 `FIBER_NODE_TOKEN_数字` 形式的环境变量。新增令牌组时也要在巡检步骤的 `env` 中加入对应映射。环境变量 JSON 兼容直接填写 `token`，建议使用独立 Secret 以便轮换与日志脱敏。本地 `--config` 文件仍使用 `tokenEnv`。
+
+- 全部节点及相关通道检查完整且 `verdict=clear` 时，Discord 收到**正常摘要**，不提醒任何用户。
+- 危险、警告、待核实、数据不完整、配置错误及巡检失败都会**提醒用户 `802020984097734656`**。消息优先列出收付不一致的 Payment Hash、节点、上下游通道和到期时间。超长消息显示省略数量。Webhook 投递失败或巡检异常时，Actions 标记本次运行为失败。
+
+巡检仅覆盖本次能读取的记录。4 小时的间隔长于默认 160 分钟安全窗口，短时 TLC 可能在两次巡检之间完成或过期。
+
 ## Agent 只读 CLI
 
 在仓库根目录安装依赖（`npm ci`）后运行 `./fiber-monitor --help`。也可用 `npm run -s cli --` 代替 `./fiber-monitor`。CLI 直连 RPC，无需启动网页，不读取浏览器节点列表。每次执行只扫描一次。
@@ -131,7 +156,7 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 
 ### 节点与认证
 
-- 单节点可以在运行环境中提供 `FIBER_RPC_URL` 和可选的 `FIBER_RPC_TOKEN`。显式传入 `--node` 或 `--config` 会替代这对环境变量，避免将令牌发到其他地址。
+- 单节点可以在运行环境中提供 `FIBER_RPC_URL` 和可选的 `FIBER_RPC_TOKEN`。多节点也可用上面的 `FIBER_NODES_JSON`。显式传入 `--node` 或 `--config` 会替代环境中的节点列表，避免将令牌发到其他地址。
 - 无需认证时可重复指定 `--node [名称=]URL`。多个节点也可以用 `--config nodes.local` 读取 JSON 数组，或用 `--config -` 从标准输入读取。名称和地址各自唯一，省略名称时按顺序生成 `node-1` 等。
 - 仅使用受信任的配置。认证字段 `tokenEnv` 填令牌对应的环境变量名，令牌本身由运行环境提供。CLI 不保存配置，不输出节点地址、请求头或 RPC 原始错误正文。
 

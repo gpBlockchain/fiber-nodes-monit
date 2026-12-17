@@ -16,6 +16,8 @@ Read-only Fiber monitoring. Run from the repository after npm ci.
 Choose one source:
   --node [NAME=]URL   Fiber HTTP(S) endpoint. Repeat for multiple nodes.
   --config PATH       JSON array of {name, rpcUrl, tokenEnv?}. Use - for stdin.
+  FIBER_NODES_JSON    JSON array of {name, rpcUrl, tokenEnv?}. Reference a
+                      FIBER_NODE_TOKEN_N variable or use an inline token.
   FIBER_RPC_URL       Single node from environment, optional FIBER_RPC_TOKEN.
                       Tokens are read from the environment only.
 
@@ -27,6 +29,7 @@ Scan options:
                       also checks funding for the payment channels in scope.
                       Use off for Fiber-only scans.
   --ckb-rpc URL       Override CKB RPC for one chain. Required for custom chains.
+                      check also accepts FIBER_CKB_RPC_URL.
   --window-minutes N  Safety window (default ${DEFAULT_SAFETY_WINDOW_MINUTES})
   --timeout-ms N      Per RPC timeout (default 10000)
   --summary           Omit payment, force-close and individual finding details
@@ -77,6 +80,7 @@ function nodeSpec(value: string) {
 function readNodes(config: string | undefined, urls: string[] | undefined): MonitoredNode[] {
   if (config !== undefined && urls) throw new UsageError('Choose either --config or --node')
   let input: unknown
+  let fromEnvJson = false
   if (config !== undefined) {
     try {
       input = JSON.parse(readFileSync(config === '-' ? 0 : config, 'utf8'))
@@ -85,19 +89,31 @@ function readNodes(config: string | undefined, urls: string[] | undefined): Moni
     }
   } else if (urls) {
     input = urls.map(nodeSpec)
+  } else if (process.env.FIBER_NODES_JSON) {
+    if (process.env.FIBER_RPC_URL || process.env.FIBER_RPC_TOKEN) {
+      throw new UsageError('Choose either FIBER_NODES_JSON or the single-node environment variables')
+    }
+    fromEnvJson = true
+    try {
+      input = JSON.parse(process.env.FIBER_NODES_JSON)
+    } catch {
+      throw new UsageError('Invalid JSON in FIBER_NODES_JSON')
+    }
   } else if (process.env.FIBER_RPC_URL) {
     input = [{ rpcUrl: process.env.FIBER_RPC_URL, tokenEnv: process.env.FIBER_RPC_TOKEN ? 'FIBER_RPC_TOKEN' : undefined }]
   } else {
-    throw new UsageError('Specify --node, --config or FIBER_RPC_URL. See --help.')
+    throw new UsageError('Specify --node, --config, FIBER_NODES_JSON or FIBER_RPC_URL. See --help.')
   }
   if (!Array.isArray(input) || input.length === 0) throw new UsageError('Expected a nonempty JSON array of nodes')
   const names = new Set<string>()
   const endpoints = new Set<string>()
+  const fields = ['name', 'rpcUrl', 'tokenEnv']
+  if (fromEnvJson) fields.push('token')
   return input.map((entry, i) => {
     const label = `node ${i + 1}`
     if (!entry || typeof entry !== 'object' || Array.isArray(entry) ||
-        Object.keys(entry).some(key => !['name', 'rpcUrl', 'tokenEnv'].includes(key))) {
-      throw new UsageError(`Invalid ${label}. Allowed fields: name, rpcUrl, tokenEnv`)
+        Object.keys(entry).some(key => !fields.includes(key))) {
+      throw new UsageError(`Invalid ${label}. Allowed fields: ${fields.join(', ')}`)
     }
     const { name, rpcUrl, tokenEnv } = entry
     const url = endpoint(rpcUrl, label)
@@ -109,12 +125,20 @@ function readNodes(config: string | undefined, urls: string[] | undefined): Moni
     names.add(id)
     endpoints.add(url)
     let token: string | undefined
-    if (tokenEnv !== undefined) {
-      if (typeof tokenEnv !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(tokenEnv)) {
+    if (fromEnvJson && entry.token !== undefined) {
+      if (tokenEnv !== undefined) throw new UsageError(`Choose token or tokenEnv for ${label}`)
+      if (typeof entry.token !== 'string' || !entry.token.trim() || /[\r\n]/.test(entry.token)) {
+        throw new UsageError(`Invalid token for ${label}`)
+      }
+      token = entry.token.trim()
+    } else if (tokenEnv !== undefined) {
+      const allowed = fromEnvJson ? /^FIBER_NODE_TOKEN_[1-9]\d*$/ : /^[A-Za-z_][A-Za-z0-9_]*$/
+      if (typeof tokenEnv !== 'string' || !allowed.test(tokenEnv)) {
         throw new UsageError(`Invalid tokenEnv for ${label}`)
       }
       token = process.env[tokenEnv]?.trim()
       if (!token) throw new UsageError(`Token environment variable missing or empty for ${label}`)
+      if (/[\r\n]/.test(token)) throw new UsageError(`Invalid token for ${label}`)
     }
     return { id, name: id, rpcUrl: url, token, createdAt: 0 }
   })
@@ -165,7 +189,8 @@ export function parseOptions(argv: string[]) {
   if (command === 'check' && (onchain !== 'all' || values['fail-on'] !== undefined)) {
     throw new UsageError('check requires full on-chain coverage and fixed exit codes. Use tlc for custom options.')
   }
-  const ckbRpc = values['ckb-rpc'] === undefined ? undefined : endpoint(values['ckb-rpc'], 'CKB RPC')
+  const ckbUrl = values['ckb-rpc'] ?? (command === 'check' ? process.env.FIBER_CKB_RPC_URL || undefined : undefined)
+  const ckbRpc = ckbUrl === undefined ? undefined : endpoint(ckbUrl, 'CKB RPC')
   if (ckbRpc && onchain === 'off') throw new UsageError('--ckb-rpc conflicts with --onchain off')
   const failOn = values['fail-on'] === undefined ? undefined : choice(values['fail-on'], ['risk', 'danger', 'attention'], 'fail-on')
   const windowMinutes = positive(values['window-minutes'] ?? String(DEFAULT_SAFETY_WINDOW_MINUTES), 'window-minutes', Math.floor(Number.MAX_SAFE_INTEGER / 60000))
