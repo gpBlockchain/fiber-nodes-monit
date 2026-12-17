@@ -3,7 +3,7 @@ import test from 'node:test'
 import type { CommitmentSettlementReport } from '../src/lib/ckb'
 import {
   CLAIM_GRACE_MS, WARNING_LEAD_MS, assessForceClose, assessTlc, autoOnchainChannels, buildMonitoredChannel,
-  buildTlcMonitorData, checkKeyOf, type OnchainCheck,
+  buildTlcMonitorData, checkKeyOf, selectTlcChannels, type OnchainCheck,
 } from '../src/lib/tlcMonitor'
 
 const now = 1_800_000_000_000
@@ -146,6 +146,48 @@ test('do not borrow another node, channel, direction, hash or a conflicting back
   assert.deepEqual(inboundRows.map(r => r.assessment.forwarding?.outcome), ['unmatched', 'unmatched'])
 })
 
+test('a channel reference survives a missing outgoing TLC without inventing a matching payment', () => {
+  const { inbound, outbound, read, report } = forwardingPair()
+  outbound.tlcs = []
+  const data = read(check(report))
+  const [route] = data.payments[0].routes
+  assert.equal(route.inbound?.channel, inbound)
+  assert.equal(route.outbound, null)
+  assert.equal(route.verdict, 'unmatched')
+  assert.equal(route.upstreamChannel?.source, 'tlc')
+  assert.equal(route.downstreamChannel?.source, 'forwarding')
+  assert.equal(route.downstreamChannel?.channel, outbound)
+  assert.equal(route.downstreamChannel?.check?.report?.status, 'settled')
+  assert.equal(data.payments[0].paidAtRisk, false)
+  assert.equal(data.tlcRows.length, 1)
+  assert.equal(data.counts.tlcOpen, 1)
+})
+
+test('empty linked channels stay scoped to one node and chain, ambiguous references stay unknown', () => {
+  const { inbound } = forwardingPair()
+  const linked = nodeChannel('ChannelReady', [], 'observer', 'down')
+  const others = [
+    { ...linked, nodeId: 'different' },
+    { ...linked, chainHash: 'other' },
+    { ...linked, channelId: 'unrelated' },
+  ]
+  const selected = selectTlcChannels([inbound, linked, ...others], inbound.tlcs[0].paymentHash)
+  assert.deepEqual(selected, [inbound, linked])
+  const resolve = (channels: typeof selected) =>
+    buildTlcMonitorData({ scannedAt: now, nodes: [], channels }, {}, now, windowMs).payments[0].routes[0]
+  assert.equal(resolve(selected).downstreamChannel?.channel, linked)
+  for (const channels of [[inbound, ...others], [...selected, { ...linked, channelId: 'DOWN' }]]) {
+    const route = resolve(channels)
+    assert.equal(route.downstreamChannel?.channelId, 'DOWN')
+    assert.equal(route.downstreamChannel?.channel, null)
+    assert.equal(route.outbound, null)
+  }
+  inbound.tlcs[0].direction = 'unknown'
+  const route = resolve(selected)
+  assert.equal(route.upstreamChannel, null)
+  assert.equal(route.downstreamChannel, null)
+})
+
 test('pending, removal, a final channel flag, ambiguous witnesses and failed lookups are not payment receipts', () => {
   const {outbound, htlc, report, assessment} = forwardingPair()
   outbound.phase = 'offchain'
@@ -278,4 +320,156 @@ test('zero is not a claim receipt; missing ownership, delay or witness does not 
   }
   assert.equal(assessForceClose(ch, check({...report, remaining: null}), [], now).ourAmount, null)
   assert.equal(assessForceClose(ch, check({...report, delayMs: null}), [], now).result, 'awaitingSettlement')
+})
+
+function settledForward(inKind: 'htlcPreimage' | 'htlcTimeout', outKind: 'htlcPreimage' | 'htlcTimeout') {
+  const { inbound, outbound, channels, report } = forwardingPair()
+  inbound.phase = 'settled'
+  inbound.initiator = 'remote'
+  report.steps[0].unlocks[0].kind = outKind
+  const upstream = structuredClone(report)
+  const step = upstream.steps[0]
+  const htlc = { ...step.htlcs[0], amount: '300300', expiryMs: inbound.tlcs[0].expiryMs!, offered: false }
+  step.txHash = 'inbound-receipt'
+  step.htlcs = [htlc]
+  step.unlocks = [{ kind: inKind, htlc, amount: htlc.amount }]
+  const checks = { [checkKeyOf(inbound)!]: check(upstream), [checkKeyOf(outbound)!]: check(report) }
+  const read = () => buildTlcMonitorData({ scannedAt: now, nodes: [], channels }, checks, now, windowMs)
+  return { inbound, outbound, channels, checks, htlc, upstream, read }
+}
+
+test('one hash compares two independent receipts, including when no TLC is left open', () => {
+  for (const [inKind, outKind, verdict] of [
+    ['htlcTimeout', 'htlcPreimage', 'mismatch'],
+    ['htlcPreimage', 'htlcPreimage', 'bothClaimed'],
+    ['htlcTimeout', 'htlcTimeout', 'bothRefunded'],
+    ['htlcPreimage', 'htlcTimeout', 'outboundRefund'],
+  ] as const) {
+    const { channels, read } = settledForward(inKind, outKind)
+    assert.deepEqual(autoOnchainChannels(channels), channels)
+    const { payments, counts } = read()
+    assert.equal(payments.length, 1)
+    const [group] = payments
+    assert.equal(group.routes.length, 1)
+    const [route] = group.routes
+    assert.equal(route.verdict, verdict)
+    assert.equal(route.inbound?.assessment.settledTxHash, 'inbound-receipt')
+    assert.equal(route.outbound?.assessment.settledTxHash, 'outbound-receipt')
+    assert.equal(route.expiryDeltaMs, 1379)
+    assert.equal(counts.tlcOpen, 0)
+    assert.equal(group.paidAtRisk, verdict === 'mismatch')
+    assert.equal(counts.danger, verdict === 'mismatch' ? 1 : 0)
+  }
+})
+
+test('a paid downstream leg needs its own upstream proof, even with a removal or an old report', () => {
+  for (const change of [
+    (p: ReturnType<typeof settledForward>) => { p.htlc.offered = true },
+    (p: ReturnType<typeof settledForward>) => { p.htlc.expiryMs += 1000 },
+    (p: ReturnType<typeof settledForward>) => { p.htlc.amount = '300000' },
+    (p: ReturnType<typeof settledForward>) => { p.upstream.steps[0].htlcs.push({ ...p.htlc, index: 1 }) },
+    (p: ReturnType<typeof settledForward>) => { p.upstream.steps[0].unlocks = [] },
+    (p: ReturnType<typeof settledForward>) => { p.checks[checkKeyOf(p.inbound)!].status = 'error' },
+    (p: ReturnType<typeof settledForward>) => { p.inbound.initiator = null },
+    (p: ReturnType<typeof settledForward>) => { p.channels.splice(0, 1) },
+  ]) {
+    const p = settledForward('htlcPreimage', 'htlcPreimage')
+    p.inbound.tlcs[0].progress = 'removed'
+    change(p)
+    const { payments, counts } = p.read()
+    assert.equal(payments[0].routes[0].verdict, 'paidUnverified')
+    assert.equal(payments[0].paidAtRisk, true)
+    assert.equal(payments[0].severity, 'warning')
+    assert.ok(counts.attention >= 1)
+  }
+})
+
+test('hash grouping keeps each forwarding attempt and each node separate, including a reverse-only link', () => {
+  const { inbound, outbound, channels, read } = forwardingPair()
+  inbound.tlcs[0].forwardingChannelId = null
+  inbound.tlcs[0].forwardingTlcId = null
+  inbound.tlcs[0].paymentHash = inbound.tlcs[0].paymentHash.toUpperCase()
+  inbound.tlcs.push({ ...inbound.tlcs[0], id: '0x03', key: 'next-in', forwardingChannelId: 'down', forwardingTlcId: '4' })
+  outbound.tlcs.push({ ...outbound.tlcs[0], id: '0x4', key: 'next-out', forwardingTlcId: '0x3' })
+  const other = structuredClone(outbound)
+  other.nodeId = 'peer'
+  other.tlcs = [other.tlcs[0]]
+  channels.push(other)
+  const { payments } = read()
+  assert.equal(payments.length, 1)
+  assert.equal(payments[0].rows.length, 5)
+  const { routes } = payments[0]
+  assert.equal(routes.length, 3)
+  assert.equal(routes.find(r => r.inbound?.tlc.id === '0x01')?.outbound?.tlc.id, '0x0')
+  assert.equal(routes.find(r => r.inbound?.tlc.id === '0x03')?.outbound?.tlc.id, '0x4')
+  assert.equal(routes.find(r => r.first.channel === other)?.verdict, 'unmatched')
+})
+
+test('no pairing based on a common hash alone and no shared bucket for absent or malformed hashes', () => {
+  const { inbound, outbound, read } = forwardingPair()
+  for (const tlc of [inbound.tlcs[0], outbound.tlcs[0]]) {
+    tlc.forwardingChannelId = null
+    tlc.forwardingTlcId = null
+  }
+  const [group] = read().payments
+  assert.equal(group.hasForwarding, false)
+  assert.deepEqual(group.routes.map(r => r.verdict).sort(), ['inboundOnly', 'outboundOnly'])
+  for (const hash of ['', '0x123']) {
+    inbound.tlcs[0].paymentHash = hash
+    outbound.tlcs[0].paymentHash = hash
+    assert.equal(read().payments.length, 2)
+  }
+})
+
+test('a confirmed outgoing payment with unverified income is listed before unrelated expiry alerts', () => {
+  const { channels, report, read } = forwardingPair()
+  report.steps[0].unlocks[0].kind = 'htlcPreimage'
+  channels.push(nodeChannel('ChannelReady', [{ ...pending({Outbound: 'Committed'}, -1), payment_hash: fundingHash }], 'other'))
+  const { payments } = read(check(report))
+  assert.equal(payments.length, 2)
+  assert.equal(payments[0].routes[0].verdict, 'paidUnverified')
+  assert.equal(payments[1].severity, 'danger')
+})
+
+test('payment alert escalates only while the paid forward has an open and expired inbound leg', () => {
+  const { inbound, report, read } = forwardingPair()
+  report.steps[0].unlocks[0].kind = 'htlcPreimage'
+  const snapshot = () => read(check(report))
+  assert.equal(snapshot().payments[0].severity, 'danger')
+  assert.equal(snapshot().counts.danger, 1)
+  inbound.tlcs[0].expiryMs = now + windowMs * 2
+  assert.equal(snapshot().payments[0].severity, 'warning')
+  inbound.tlcs[0].expiryMs = now - 1
+  inbound.tlcs[0].progress = 'removed'
+  assert.equal(snapshot().payments[0].severity, 'warning')
+  assert.equal(snapshot().counts.tlcOpen, 0)
+  assert.equal(snapshot().counts.attention, 1)
+})
+
+test('off-chain removal and a failed on-chain recheck do not prove an outgoing payment', () => {
+  const { outbound, report, read } = forwardingPair()
+  outbound.tlcs[0].progress = 'removing'
+  outbound.phase = 'offchain'
+  const [removed] = read().payments
+  assert.equal(removed.routes[0].verdict, 'outboundRemoved')
+  assert.equal(removed.paidAtRisk, false)
+  report.steps[0].unlocks[0].kind = 'htlcPreimage'
+  outbound.phase = 'settled'
+  const failed = read({ ...check(report), status: 'error', error: 'unavailable' })
+  assert.equal(failed.payments[0].paidAtRisk, false)
+  assert.equal(failed.forceCloseRows[0].assessment.result, 'checkFailed')
+  assert.equal(failed.payments[0].routes[0].outbound?.assessment.settledTxHash, null)
+})
+
+test('unrelated risks for the same hash count once, without losing a single TLC', () => {
+  const { outbound } = forwardingPair()
+  outbound.phase = 'offchain'
+  const peer = structuredClone(outbound)
+  peer.nodeId = 'second-node'
+  const { counts, payments } = buildTlcMonitorData({scannedAt: now, nodes: [], channels: [outbound, peer]}, {}, now, windowMs)
+  assert.equal(counts.tlcDanger, 2)
+  assert.equal(counts.danger, 1)
+  assert.equal(counts.attention, 1)
+  assert.equal(payments[0].routes.length, 2)
+  assert.ok(payments[0].routes.every(route => !route.inbound))
 })

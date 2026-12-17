@@ -1,0 +1,243 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { fileURLToPath } from 'node:url'
+import test, { type TestContext } from 'node:test'
+import { parseOptions } from '../cli/options'
+
+const cli = fileURLToPath(new URL('../fiber-monitor', import.meta.url))
+const hash = (n: number) => '0x' + n.toString(16).padStart(2, '0').repeat(32)
+const hex = (n: number) => '0x' + n.toString(16)
+const le = (n: number, bytes: number) => Buffer.from(n.toString(16).padStart(bytes * 2, '0'), 'hex').reverse().toString('hex')
+const paymentHash = hash(171)
+const chainHash = hash(11)
+const testToken = 'test-only-no-output'
+
+async function invoke(args: string[], input = '', env: Record<string, string> = {}) {
+  const child = spawn(process.execPath, [cli, ...args], {
+    env: { ...process.env, FIBER_RPC_URL: '', FIBER_RPC_TOKEN: '', ...env },
+    timeout: 15000,
+  })
+  let stdout = ''
+  let stderr = ''
+  child.stdout.on('data', data => { stdout += data })
+  child.stderr.on('data', data => { stderr += data })
+  child.stdin.end(input)
+  const [code] = await once(child, 'close')
+  assert.ok(!stdout.includes(testToken) && !stderr.includes(testToken))
+  assert.equal(stderr, '')
+  assert.equal(stdout.trim().split('\n').length, 1)
+  const result = JSON.parse(stdout)
+  assert.equal(result.schemaVersion, 1)
+  return { code, result }
+}
+
+function fixture() {
+  const transactions = new Map<string, unknown>()
+  const spends = new Map<string, string>()
+  const channels = [true, false].map(inbound => {
+    const id = inbound ? 1 : 2
+    const amount = inbound ? 100010000 : 100000000
+    const expiry = 1700000000000 + (inbound ? 600000 : 0)
+    const funding = hash(id + 10)
+    const commitment = hash(id + 20)
+    const receipt = hash(id + 30)
+    const args = '0x' + '00'.repeat(56) + (inbound ? '01' : '02')
+    const lock = { code_hash: hash(99), args, hash_type: 'type' }
+    const view = (previous: string, outputs: unknown[], witness = '0x') => ({
+      transaction: { inputs: [{ previous_output: { tx_hash: previous, index: '0x0' } }], outputs, witnesses: [witness] },
+      tx_status: { status: 'committed', block_hash: hash(44) },
+    })
+    const htlc = (inbound ? '01' : '00') + le(amount, 16) + paymentHash.slice(2, 42) + '00'.repeat(40) + le(expiry / 1000, 8)
+    const unlock = (inbound ? '0000' : '0001') + '00'.repeat(65) + (inbound ? '' : '11'.repeat(32))
+    const witness = '0x' + '00'.repeat(16) + '0101' + htlc + '00'.repeat(72) + unlock
+    transactions.set(funding, view(hash(0), [{ lock }]))
+    transactions.set(commitment, view(funding, [{ lock }]))
+    transactions.set(receipt, view(commitment, [], witness))
+    spends.set(args, receipt)
+    return {
+      channel_id: hash(id), channel_outpoint: { tx_hash: funding, index: '0x0' },
+      shutdown_transaction_hash: commitment, state: { state_name: 'Closed', state_flags: 'UNCOOPERATIVE_REMOTE' },
+      pending_tlcs: [{ id: hex(id), amount: hex(amount), payment_hash: paymentHash, expiry: hex(expiry),
+        status: { [inbound ? 'Inbound' : 'Outbound']: 'Committed' },
+        forwarding_channel_id: hash(3 - id), forwarding_tlc_id: hex(3 - id) }],
+    }
+  })
+  return { channels, transactions, spends }
+}
+
+async function mockRpc(t: TestContext, snapshot?: { channels: unknown[]; peers?: unknown[] }) {
+  const { channels, transactions, spends } = fixture()
+  const calls: { path: string; method: string; auth?: string; params: unknown[] }[] = []
+  const server = createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const { id, method, params } = JSON.parse(body)
+    const path = req.url!
+    calls.push({ path, method, auth: req.headers.authorization, params })
+    if (path === '/timeout') return
+    if (path === '/error' || (path === '/no-peers' && method === 'list_peers')) {
+      res.end(JSON.stringify({ id, error: { code: -1, message: testToken } }))
+      return
+    }
+    let result
+    switch (method) {
+      case 'node_info': result = { chain_hash: chainHash, version: 'test' }; break
+      case 'list_channels': result = path === '/invalid' ? {} : { channels: snapshot?.channels ?? channels }; break
+      case 'list_peers': result = { peers: snapshot?.peers ?? [{}] }; break
+      case 'get_live_cell': result = { status: snapshot ? 'live' : 'dead' }; break
+      case 'get_header': result = { timestamp: hex(1699999000000) }; break
+      case 'get_transaction': result = transactions.get(params[0]); break
+      case 'get_transactions': result = { objects: [{ io_type: 'input', tx_hash: spends.get(params[0].script.args) }] }; break
+    }
+    res.end(JSON.stringify({ jsonrpc: '2.0', id, result }))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const addr = server.address()
+  assert.ok(addr && typeof addr !== 'string')
+  return { url: 'http://127.0.0.1:' + addr.port, calls }
+}
+
+test('CLI rejects bad arguments before contacting nodes', () => {
+  const node = ['--node', 'http://127.0.0.1:8227']
+  for (const args of [['payment', '0x1234'], ['--onchain', 'maybe'], ['--window-minutes', '0'],
+    ['--timeout-ms', '-1'], ['--filter', 'bad'], ['--node', 'http://127.0.0.1:8227'], ['--token', testToken]]) {
+    assert.throws(() => parseOptions([...args, ...node]))
+  }
+})
+
+test('CLI verifies both settlement witnesses and only sends the configured token to Fiber', async t => {
+  const { url, calls } = await mockRpc(t)
+  const config = JSON.stringify([{ name: 'relay', rpcUrl: url + '/fiber', tokenEnv: 'FIBER_TEST_AUTH' }])
+  const { code, result } = await invoke(['tlc', '--config', '-', '--ckb-rpc', url + '/ckb', '--filter', 'risk',
+    '--fail-on', 'risk'], config, { FIBER_TEST_AUTH: testToken })
+  assert.equal(code, 4)
+  assert.equal(result.status, 'complete')
+  assert.equal(result.counts.possibleLoss, 1)
+  assert.equal(result.counts.paidAtRisk, 1)
+  assert.equal(result.onchain.uniqueOutpoints, 2)
+  assert.equal(result.payments[0].paymentHash, paymentHash)
+  const [route] = result.payments[0].routes
+  assert.equal(route.verdict, 'mismatch')
+  assert.equal(route.node, 'relay')
+  assert.equal(route.expiryDeltaMs, 600000)
+  assert.equal(route.upstreamChannel.stateName, 'Closed')
+  assert.deepEqual(route.upstreamChannel.stateFlags, ['UNCOOPERATIVE_REMOTE'])
+  assert.equal(route.upstreamChannel.initiator, 'remote')
+  assert.equal(route.upstreamChannel.peerConnected, null)
+  assert.equal(route.downstreamChannel.onchain.channelStatus, 'settled')
+  assert.equal(route.inbound.onchain.outcome, 'returnedToUpstream')
+  assert.equal(route.inbound.onchain.settlementTxHash, hash(31))
+  assert.equal(route.outbound.onchain.outcome, 'paid')
+  assert.equal(route.outbound.onchain.settlementTxHash, hash(32))
+  assert.equal(route.outbound.displayAmount, '1 CKB')
+  assert.equal(route.outbound.offchain.status, 'Committed')
+  assert.deepEqual(calls.filter(c => c.path === '/fiber').map(c => c.method).sort(), ['list_channels', 'node_info'])
+  assert.deepEqual(calls.find(c => c.method === 'list_channels')?.params, [{ include_closed: true }])
+  for (const call of calls) assert.equal(call.auth, call.path === '/fiber' ? 'Bearer ' + testToken : undefined)
+  assert.ok(!JSON.stringify(result).includes(url))
+})
+
+function openChannels() {
+  return fixture().channels.map((c, index) => ({
+    ...c, shutdown_transaction_hash: null, latest_commitment_transaction_hash: hash(90 + index),
+    state: { state_name: 'ChannelReady' }, pubkey: hash(50 + index),
+    enabled: !index, local_balance: '0x123', remote_balance: '0x456',
+    offered_tlc_balance: '0x0', received_tlc_balance: '0x123',
+  }))
+}
+
+test('a payment keeps the channel referenced by a missing TLC and checks funding without leaking local commitments', async t => {
+  const channels = openChannels()
+  channels[0].pending_tlcs = []
+  const unrelated = { ...channels[0], channel_id: hash(7), channel_outpoint: { tx_hash: hash(8), index: '0x0' } }
+  const { url, calls } = await mockRpc(t, {
+    channels: [unrelated, ...channels], peers: [{ pubkey: channels[0].pubkey.slice(2).toUpperCase() }],
+  })
+  const { code, result } = await invoke(['payment', paymentHash, '--node', url, '--ckb-rpc', url + '/ckb'])
+  assert.equal(code, 0)
+  assert.equal(result.onchain.uniqueOutpoints, 2)
+  assert.equal(result.counts.payments, 1)
+  const [route] = result.payments[0].routes
+  assert.equal(route.verdict, 'unmatched')
+  assert.equal(route.inbound, null)
+  assert.equal(route.upstreamChannel.channelId, hash(1))
+  assert.equal(route.upstreamChannel.source, 'forwarding')
+  assert.equal(route.upstreamChannel.stateName, 'ChannelReady')
+  assert.equal(route.upstreamChannel.peerConnected, true)
+  assert.equal(route.upstreamChannel.enabled, true)
+  assert.equal(route.upstreamChannel.pendingTlcCount, 0)
+  assert.equal(route.upstreamChannel.localBalance, '0x123')
+  assert.equal(route.upstreamChannel.onchain.channelStatus, 'fundingLive')
+  assert.equal(route.downstreamChannel.source, 'tlc')
+  assert.equal(route.downstreamChannel.enabled, false)
+  assert.equal(route.downstreamChannel.peerConnected, false)
+  assert.equal(route.outbound.onchain.outcome, 'unknown')
+  assert.deepEqual(calls.filter(c => c.path === '/ckb').map(c => c.method), ['get_live_cell', 'get_live_cell'])
+  assert.equal(calls.filter(c => c.method === 'list_peers').length, 1)
+})
+
+test('unavailable peer lists leave TLC evidence intact with unknown connectivity and a partial status', async t => {
+  const { url } = await mockRpc(t, { channels: openChannels() })
+  for (const path of ['/no-peers', '']) {
+    const { code, result } = await invoke(['tlc', '--node', url + path, '--onchain', 'off'])
+    assert.equal(code, 3)
+    assert.equal(result.status, 'partial')
+    assert.equal(result.counts.failedNodes, 0)
+    assert.equal(result.peerErrors.length, 1)
+    const [route] = result.payments[0].routes
+    assert.equal(route.upstreamChannel.peerConnected, null)
+    assert.equal(route.downstreamChannel.peerConnected, null)
+    assert.equal(route.downstreamChannel.enabled, false)
+    assert.equal(route.inbound.offchain.status, 'Committed')
+    assert.equal(route.outbound.offchain.status, 'Committed')
+  }
+})
+
+test('CLI reports partial coverage even when a payment is missing or an alert fires', async t => {
+  const { url, calls } = await mockRpc(t)
+  const args = ['--node', 'relay=' + url, '--node', 'offline=' + url + '/error', '--ckb-rpc', url + '/ckb']
+  const missing = await invoke(['payment', hash(40), ...args])
+  assert.equal(missing.code, 3)
+  assert.equal(missing.result.found, null)
+  assert.equal(missing.result.counts.failedNodes, 1)
+  assert.equal(calls.some(c => c.path === '/ckb'), false)
+  const risk = await invoke(['payment', paymentHash.toUpperCase(), ...args, '--summary', '--fail-on', 'danger'])
+  assert.equal(risk.code, 3)
+  assert.equal(risk.result.counts.danger, 1)
+  assert.equal(risk.result.found, true)
+  assert.equal(risk.result.payments, undefined)
+  assert.equal(risk.result.nodeErrors[0].node, 'offline')
+})
+
+test('disabled and unavailable CKB checks are distinguishable and never imply a receipt', async t => {
+  const { url, calls } = await mockRpc(t)
+  const disabled = await invoke(['--node', url, '--onchain', 'off'])
+  assert.equal(disabled.code, 0)
+  assert.equal(disabled.result.onchain.selectedChannels, 0)
+  assert.equal(disabled.result.payments[0].routes[0].outbound.onchain.outcome, 'unknown')
+  assert.equal(disabled.result.counts.paidAtRisk, 0)
+  const unavailable = await invoke(['force-close', '--node', url])
+  assert.equal(unavailable.code, 3)
+  assert.equal(unavailable.result.forceCloses.length, 2)
+  assert.equal(unavailable.result.forceCloses[0].result, 'checkFailed')
+  assert.equal(unavailable.result.onchain.issues.length, 2)
+  assert.equal(calls.length, 4)
+})
+
+test('overview uses environment, timeouts and invalid channel data are node failures', async t => {
+  const { url, calls } = await mockRpc(t)
+  const overview = await invoke(['overview'], '', { FIBER_RPC_URL: url, FIBER_RPC_TOKEN: testToken })
+  assert.equal(overview.code, 0)
+  assert.ok(calls.every(c => c.auth === 'Bearer ' + testToken))
+  assert.equal(overview.result.nodes[0].peersCount, 1)
+  assert.equal(overview.result.nodes[0].channelsCount, 2)
+  const failure = await invoke(['tlc', '--node', url + '/timeout', '--node', url + '/invalid', '--timeout-ms', '500'])
+  assert.equal(failure.code, 1)
+  assert.equal(failure.result.status, 'failed')
+  assert.match(failure.result.nodes[0].error, /timeout/)
+  assert.match(failure.result.nodes[1].error, /list_channels/)
+})

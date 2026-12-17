@@ -4,8 +4,10 @@ import { copyToClipboard } from './lib/clipboard'
 import { hexToNumberMaybe, formatJson, isHttpUrl, safeUrlLabel, shorten } from './lib/format'
 import { loadNodes, saveNodes, type MonitoredNode } from './lib/storage'
 import { callFiberRpc } from './lib/rpc'
+import { fetchNodeSummary, runWithConcurrency, scanTlcNodes, type NodeSummary } from './lib/monitorScan'
 import { addressPresenceInTrace, buildTraceEvidence, matchChannelToTrace, type AddressPresence } from './lib/traceAssociation'
 import { loadLang, saveLang, translations, I18nContext, useT, type Lang, type Translations } from './lib/i18n'
+import PaymentFlows from './components/PaymentFlows'
 import NetworkTopology from './components/NetworkTopology'
 import RelatedChannelRecords, { type RelatedChannel } from './components/RelatedChannelRecords'
 import {
@@ -39,16 +41,15 @@ import {
   ONCHAIN_RECHECK_MS,
   WARNING_LEAD_MS,
   autoOnchainChannels,
-  buildMonitoredChannel,
   buildTlcMonitorData,
   checkKeyOf,
   formatDurationShort,
   isAttention,
   isFinalReport,
+  isForceClosePhase,
   isOnchainTlcPhase,
   loadTlcMonitorSettings,
   ourWitnessBalanceKind,
-  pruneTlcFirstSeen,
   saveTlcMonitorSettings,
   parseChannelOutpoint,
   type ForceCloseInitiator,
@@ -56,7 +57,6 @@ import {
   type MonitoredChannel,
   type OnchainCheck,
   type TlcMonitorData,
-  type TlcMonitorNodeResult,
   type TlcMonitorScan,
   type TlcMonitorSettings,
   type TlcRow,
@@ -174,17 +174,6 @@ function parseTlcStatus(value: unknown, t: Translations): { direction: string; l
   return { direction, label: direction }
 }
 
-type NodeSummary = {
-  nodeId: string
-  ok: boolean
-  updatedAt: number
-  latencyMs: number
-  nodeInfo?: JsonObj
-  peersCount?: number
-  channelsCount?: number
-  error?: string
-}
-
 type NodeDetails = {
   fetchedAt: number
   nodeInfo: JsonObj
@@ -254,87 +243,6 @@ function useInterval(callback: () => void, delay: number | null) {
   }, [delay])
 }
 
-async function runWithConcurrency<T, R>(
-  items: T[],
-  concurrency: number,
-  fn: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results: R[] = new Array(items.length)
-  let nextIndex = 0
-  let active = 0
-
-  return new Promise((resolve, reject) => {
-    if (!items.length) {
-      resolve(results)
-      return
-    }
-
-    const runNext = () => {
-      if (nextIndex >= items.length) {
-        if (active === 0) {
-          resolve(results)
-        }
-        return
-      }
-
-      const currentIndex = nextIndex
-      nextIndex += 1
-      active += 1
-
-      fn(items[currentIndex], currentIndex)
-        .then((res) => {
-          results[currentIndex] = res
-        })
-        .catch((err) => {
-          reject(err)
-        })
-        .finally(() => {
-          active -= 1
-          runNext()
-        })
-    }
-
-    const initial = Math.min(concurrency, items.length)
-    for (let i = 0; i < initial; i += 1) {
-      runNext()
-    }
-  })
-}
-
-async function fetchNodeSummary(node: MonitoredNode): Promise<NodeSummary> {
-  const started = performance.now()
-  try {
-    const nodeInfo = await callFiberRpc<JsonObj>(node, 'node_info')
-    const peers = await callFiberRpc<{ peers: unknown[] }>(node, 'list_peers')
-    const channels = await callFiberRpc<{ channels: unknown[] }>(node, 'list_channels', {
-      include_closed: true,
-    })
-
-    const peersCount = peers?.peers?.length ?? 0
-    const channelsCount = channels?.channels?.length ?? 0
-    const latencyMs = Math.max(0, Math.round(performance.now() - started))
-
-    return {
-      nodeId: node.id,
-      ok: true,
-      updatedAt: Date.now(),
-      latencyMs,
-      nodeInfo,
-      peersCount,
-      channelsCount,
-    }
-  } catch (err) {
-    const latencyMs = Math.max(0, Math.round(performance.now() - started))
-    return {
-      nodeId: node.id,
-      ok: false,
-      updatedAt: Date.now(),
-      latencyMs,
-      error: err instanceof Error ? err.message : String(err),
-    }
-  }
-}
-
 async function fetchNodeDetails(node: MonitoredNode, opts?: { onlyPending?: boolean }): Promise<NodeDetails> {
   const channelParams = opts?.onlyPending ? { only_pending: true } : { include_closed: true }
   const [nodeInfo, peersRes, channelsRes, graphNodes, graphChannels] = await Promise.all([
@@ -364,40 +272,6 @@ async function fetchNodeDetails(node: MonitoredNode, opts?: { onlyPending?: bool
 const BASE_DOCUMENT_TITLE = document.title
 
 type TlcCheckMode = 'auto' | 'refresh' | 'force'
-
-async function scanNodeForTlcMonitor(
-  node: MonitoredNode,
-  firstSeen: Map<string, number>,
-  scannedAt: number,
-): Promise<{ result: TlcMonitorNodeResult; channels: MonitoredChannel[] }> {
-  const owner = { nodeId: node.id, nodeName: node.name }
-  try {
-    const [nodeInfo, channelsRes] = await Promise.all([
-      callFiberRpc<JsonObj>(node, 'node_info'),
-      callFiberRpc<{ channels: unknown[] }>(node, 'list_channels', { include_closed: true }),
-    ])
-    const chainHash = getString(asObj(nodeInfo), 'chain_hash')
-    const rawChannels = Array.isArray(channelsRes?.channels) ? channelsRes.channels : []
-    const channels = rawChannels
-      .map((raw) => buildMonitoredChannel(owner, raw, chainHash, firstSeen, scannedAt))
-      .filter((c): c is MonitoredChannel => c !== null)
-    return {
-      result: { ...owner, ok: true, error: null, chainHash, channelCount: rawChannels.length },
-      channels,
-    }
-  } catch (err) {
-    return {
-      result: {
-        ...owner,
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-        chainHash: null,
-        channelCount: 0,
-      },
-      channels: [],
-    }
-  }
-}
 
 function App() {
   const [lang, setLang] = useState<Lang>(() => loadLang())
@@ -432,7 +306,10 @@ function App() {
     total: 0,
   })
   const [expandedChannels, setExpandedChannels] = useState<Set<string>>(new Set())
-  const [viewMode, setViewMode] = useState<'dashboard' | 'paymentSearch' | 'rpcDebug' | 'channelOutpointSearch' | 'tlcMonitor' | 'commitmentTrace' | 'nodeControl' | 'networkTopology'>('dashboard')
+  const [viewMode, setViewMode] = useState<'dashboard' | 'paymentSearch' | 'rpcDebug' | 'channelOutpointSearch' | 'tlcMonitor' | 'commitmentTrace' | 'nodeControl' | 'networkTopology'>(
+    () => typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('view') === 'tlcMonitor'
+      ? 'tlcMonitor' : 'dashboard',
+  )
   const [isOverviewCollapsed, setIsOverviewCollapsed] = useState(false)
   const [channelStateFilter, setChannelStateFilter] = useState<string>('ALL')
   const [paymentHashQuery, setPaymentHashQuery] = useState('')
@@ -1399,8 +1276,10 @@ function App() {
         const key = checkKeyOf(channel)
         if (!key || !channel.outpoint || tlcInFlightRef.current.has(key)) continue
         const existing = tlcChecksRef.current[key]
-        if (mode !== 'force' && isFinalReport(existing?.report ?? null)) continue
-        if (mode === 'auto' && existing && startedAt - existing.checkedAt < ONCHAIN_RECHECK_MS) continue
+        if (mode !== 'force' && existing?.status !== 'error' && isFinalReport(existing?.report ?? null)) continue
+        const needsCommitment = isForceClosePhase(channel.phase) && existing?.report?.status === 'fundingLive'
+          && existing.report.commitmentTxHash !== channel.knownCommitmentTxHash
+        if (mode === 'auto' && existing && !needsCommitment && startedAt - existing.checkedAt < ONCHAIN_RECHECK_MS) continue
         tlcInFlightRef.current.add(key)
         jobs.push({ key, channel, previous: existing?.report ?? null })
       }
@@ -1429,7 +1308,7 @@ function App() {
               cfg.rpcUrl,
               cfg.commitmentCodeHash,
               channel.outpoint,
-              channel.knownCommitmentTxHash,
+              isForceClosePhase(channel.phase) ? channel.knownCommitmentTxHash : null,
               previous,
             )
             check = { status: 'done', report, error: null, checkedAt: Date.now() }
@@ -1456,21 +1335,12 @@ function App() {
     setTlcScanState({ status: 'scanning' })
     setTlcScanProgress({ completed: 0, total: nodes.length })
     try {
-      const scannedAt = Date.now()
-      const perNode = await runWithConcurrency(nodes, 10, async (node: MonitoredNode) => {
-        const res = await scanNodeForTlcMonitor(node, tlcFirstSeenRef.current, scannedAt)
+      const scan = await scanTlcNodes(nodes, tlcFirstSeenRef.current, () => {
         setTlcScanProgress((prev) => ({
           completed: Math.min(prev.completed + 1, prev.total),
           total: prev.total,
         }))
-        return res
       })
-      const scan: TlcMonitorScan = {
-        scannedAt,
-        nodes: perNode.map((r) => r.result),
-        channels: perNode.flatMap((r) => r.channels),
-      }
-      pruneTlcFirstSeen(tlcFirstSeenRef.current, scan)
       setTlcScan(scan)
       setTlcNow(Date.now())
       setTlcScanState({ status: 'done' })
@@ -1494,11 +1364,13 @@ function App() {
     runTlcScanRef.current = runTlcScan
   }, [runTlcScan])
 
+  const initialScan = viewMode === 'tlcMonitor' && !tlcScan && tlcSettings.autoRescanMinutes === 0
+  const hasNodes = nodes.length > 0
   useEffect(() => {
-    if (tlcSettings.autoRescanMinutes <= 0) return
+    if (!hasNodes || (!initialScan && tlcSettings.autoRescanMinutes <= 0)) return
     const id = window.setTimeout(() => void runTlcScanRef.current(), 0)
     return () => window.clearTimeout(id)
-  }, [tlcSettings.autoRescanMinutes])
+  }, [hasNodes, initialScan, tlcSettings.autoRescanMinutes])
 
   useInterval(
     () => void runTlcScan(),
@@ -1521,11 +1393,6 @@ function App() {
   useEffect(() => {
     document.title = tlcDangerCount > 0 ? `(${tlcDangerCount}) ⚠ ${BASE_DOCUMENT_TITLE}` : BASE_DOCUMENT_TITLE
   }, [tlcDangerCount])
-
-  const openTlcMonitor = () => {
-    setViewMode('tlcMonitor')
-    if (!tlcScan) void runTlcScan()
-  }
 
   const openCommitmentTrace = (channel: MonitoredChannel) => {
     if (!channel.outpoint) return
@@ -1603,7 +1470,7 @@ function App() {
 
   return (
     <I18nContext.Provider value={t}>
-    <div className="appShell">
+    <div className={viewMode === 'tlcMonitor' ? 'appShell monitorShell' : 'appShell'}>
       <aside className="side">
         <div className="brand">
           <div className="brandTitle">FIBER MONITOR</div>
@@ -1703,9 +1570,9 @@ function App() {
       <main className="main">
         <div className="topbar">
           <div className="titleBlock">
-            <div className="title">NODES DASHBOARD</div>
+            <div className="title">{viewMode === 'tlcMonitor' ? 'TLC MONITOR' : 'NODES DASHBOARD'}</div>
             <div className="subtitle">
-              {t.subtitle}
+              {viewMode === 'tlcMonitor' ? t.tlcMonitorTitle : t.subtitle}
             </div>
           </div>
           <div className="mainActions">
@@ -1730,7 +1597,7 @@ function App() {
               </button>
               <button
                 className={viewMode === 'tlcMonitor' ? 'btn' : 'btn btnGhost'}
-                onClick={openTlcMonitor}
+                onClick={() => setViewMode('tlcMonitor')}
               >
                 {t.tlcMonitorTab}
                 {tlcData && tlcData.counts.attention > 0 ? (
@@ -4749,35 +4616,6 @@ function CopyHash({ value, left = 10, right = 8 }: { value: string; left?: numbe
   )
 }
 
-function TlcStatTile({
-  label,
-  value,
-  note,
-  severity,
-}: {
-  label: string
-  value: React.ReactNode
-  note?: string
-  severity?: TlcSeverity
-}) {
-  return (
-    <div
-      style={{
-        display: 'grid',
-        gap: 4,
-        padding: '10px 12px',
-        border: '1px solid var(--line)',
-        borderRadius: 14,
-        background: 'rgba(6,8,14,0.35)',
-      }}
-    >
-      <div className="label">{label}</div>
-      <div style={{ fontSize: 20, fontWeight: 600, color: severityColor(severity) ?? 'var(--ink)' }}>{value}</div>
-      {note ? <div className="smallNote">{note}</div> : null}
-    </div>
-  )
-}
-
 function TlcMonitorTlcRow({ row, now }: { row: TlcRow; now: number }) {
   const t = useT()
   const { channel, tlc, assessment } = row
@@ -5082,6 +4920,7 @@ function TlcMonitorView({
   onTrace: (channel: MonitoredChannel) => void
 }) {
   const t = useT()
+  const [panel, setPanel] = useState<'payments' | 'raw' | 'closes'>('payments')
   const [tlcFilter, setTlcFilter] = useState<TlcRowFilter>('open')
   const [fcFilter, setFcFilter] = useState<ForceCloseRowFilter>('open')
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
@@ -5092,9 +4931,10 @@ function TlcMonitorView({
     () => (data?.forceCloseRows ?? []).filter((r) => fcFilter === 'all' || r.assessment.severity !== 'ok'),
     [data, fcFilter],
   )
-  const forceCloseChannels = useMemo(() => (data?.forceCloseRows ?? []).map((r) => r.channel), [data])
+  const checkableChannels = useMemo(() => scan?.channels.filter(c => checkKeyOf(c)) ?? [], [scan])
   const counts = data?.counts ?? null
   const failedNodes = scan?.nodes.filter((n) => !n.ok) ?? []
+  const peerErrors = scan?.nodes.filter(n => n.peerError) ?? []
   const hasCustomChain =
     scan?.nodes.some((n) => n.chainHash != null && detectNetworkByChainHash(n.chainHash) === 'custom') ?? false
   const tlcFilterCounts: Record<TlcRowFilter, number> = {
@@ -5103,6 +4943,11 @@ function TlcMonitorView({
     offchain: counts?.tlcOffchain ?? 0,
     onchain: counts?.tlcOnchain ?? 0,
     all: data?.tlcRows.length ?? 0,
+  }
+  const panelCounts = {
+    payments: data?.payments.length ?? 0,
+    raw: data?.tlcRows.length ?? 0,
+    closes: counts?.forceCloseTotal ?? 0,
   }
   const fcFilterCounts: Record<ForceCloseRowFilter, number> = {
     open: counts?.forceCloseOpen ?? 0,
@@ -5126,23 +4971,17 @@ function TlcMonitorView({
   }
 
   return (
-    <div className="layout">
-      <section className="card">
-        <div className="cardHeader">
-          <div className="cardTitle">{t.tlcMonitorTitle}</div>
-          <div className="muted">
-            {scanState.status === 'scanning'
-              ? t.tlcScanning(scanProgress.completed, scanProgress.total)
-              : scan
-                ? t.tlcLastScan(new Date(scan.scannedAt).toLocaleString())
-                : t.tlcNotScanned}
-          </div>
-        </div>
-        <div className="cardBody" style={{ display: 'grid', gap: 12 }}>
-          <div className="smallNote">{t.tlcMonitorHint}</div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'flex-end' }}>
-            <div className="field">
-              <div className="label">{t.tlcAutoRescan}</div>
+    <div className="layout flowMonitor">
+      <section className="card flowControls">
+        <div className="cardBody">
+          <div className="flowControlsRow">
+            <div className="flowScanTime" role="status">
+              <b>{t.tlcStatNodes} {scan ? scan.nodes.length - failedNodes.length : '—'} / {scan?.nodes.length ?? nodesCount}</b>
+              <span>{scanState.status === 'scanning' ? t.tlcScanning(scanProgress.completed, scanProgress.total)
+                : scan ? t.tlcLastScan(new Date(scan.scannedAt).toLocaleString()) : t.tlcNotScanned}</span>
+            </div>
+            <label className="field">
+              <span className="label">{t.tlcAutoRescan}</span>
               <select
                 className="input"
                 value={settings.autoRescanMinutes}
@@ -5155,9 +4994,9 @@ function TlcMonitorView({
                   </option>
                 ))}
               </select>
-            </div>
-            <div className="field">
-              <div className="label">{t.tlcSafetyWindow}</div>
+            </label>
+            <label className="field">
+              <span className="label">{t.tlcSafetyWindow}</span>
               <input
                 className="input"
                 type="number"
@@ -5167,10 +5006,10 @@ function TlcMonitorView({
                 onBlur={() => setWindowDraft(String(settings.safetyWindowMinutes))}
                 style={{ padding: '6px 10px', fontSize: 12, width: 120 }}
               />
-            </div>
+            </label>
             {hasCustomChain ? (
-              <div className="field" style={{ flex: '1 1 280px' }}>
-                <div className="label">{t.tlcCustomCkbRpc}</div>
+              <label className="field" style={{ flex: '1 1 280px' }}>
+                <span className="label">{t.tlcCustomCkbRpc}</span>
                 <input
                   className="input"
                   value={customCkbRpcUrl}
@@ -5178,13 +5017,13 @@ function TlcMonitorView({
                   placeholder={t.ckbRpcUrlPlaceholder}
                   style={{ padding: '6px 10px', fontSize: 12 }}
                 />
-              </div>
+              </label>
             ) : null}
             <div className="spacer" />
             <button
               className="btn btnGhost"
-              onClick={() => onCheck(forceCloseChannels, 'refresh')}
-              disabled={!forceCloseChannels.length}
+              onClick={() => onCheck(checkableChannels, 'refresh')}
+              disabled={!checkableChannels.length}
             >
               {t.tlcCheckOnchainAll}
             </button>
@@ -5192,9 +5031,11 @@ function TlcMonitorView({
               {t.tlcScanAll}
             </button>
           </div>
-          <div className="smallNote">
-            {t.tlcThresholdNote(settings.safetyWindowMinutes, WARNING_LEAD_MS / 60_000, CLAIM_GRACE_MS / 60_000)}
-          </div>
+          <details className="flowRules">
+            <summary>{t.flow.settings}</summary>
+            <div>{t.tlcMonitorHint} {t.flow.explanation}</div>
+            <div>{t.tlcThresholdNote(settings.safetyWindowMinutes, WARNING_LEAD_MS / 60_000, CLAIM_GRACE_MS / 60_000)}</div>
+          </details>
           {scanState.status === 'scanning' ? (
             <div>
               <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
@@ -5231,6 +5072,9 @@ function TlcMonitorView({
               </div>
             </div>
           ) : null}
+          {peerErrors.length > 0 && (
+            <div className="smallNote" role="status">{t.flow.peerError} · {peerErrors.map(n => n.nodeName).join(', ')}</div>
+          )}
           {failedNodes.length ? (
             <div className="dangerRow">
               <div style={{ display: 'grid', gap: 4 }}>
@@ -5243,151 +5087,146 @@ function TlcMonitorView({
               </div>
             </div>
           ) : null}
-          {counts ? (
-            <div style={{ display: 'grid', gap: 10, gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))' }}>
-              <TlcStatTile label={t.tlcStatDanger} value={counts.danger} severity={counts.danger ? 'danger' : 'ok'} />
-              <TlcStatTile
-                label={t.tlcStatAttention}
-                value={counts.attention}
-                severity={counts.attention ? 'warning' : 'ok'}
-              />
-              <TlcStatTile
-                label={t.tlcStatOpenTlcs}
-                value={counts.tlcOpen}
-                note={t.tlcStatOpenSplit(counts.tlcOffchain, counts.tlcOnchain)}
-              />
-              <TlcStatTile
-                label={t.tlcStatForceClosed}
-                value={counts.forceCloseTotal}
-                note={t.tlcStatForceClosedSplit(counts.forceCloseOpen)}
-                severity={counts.forceCloseAttention ? 'warning' : undefined}
-              />
-              <TlcStatTile
-                label={t.tlcStatUnclaimed}
-                value={`${formatCkbBalance(counts.unclaimedShannons)} CKB`}
-                note={t.tlcStatUnclaimedSplit(counts.unclaimedChannels)}
-                severity={counts.unclaimedChannels ? 'warning' : undefined}
-              />
-              <TlcStatTile
-                label={t.tlcStatNodes}
-                value={scan?.nodes.length ?? 0}
-                note={t.tlcStatNodesSplit(counts.nodesFailed)}
-                severity={counts.nodesFailed ? 'warning' : undefined}
-              />
-            </div>
-          ) : null}
         </div>
       </section>
-
-      <section className="card">
-        <div className="cardHeader">
-          <div className="cardTitle">{t.tlcTableTitle}</div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            {TLC_ROW_FILTERS.map((filter) => (
-              <button
-                key={filter}
-                className={tlcFilter === filter ? 'btn' : 'btn btnGhost'}
-                style={SMALL_BUTTON_STYLE}
-                onClick={() => setTlcFilter(filter)}
-              >
-                {t.tlcFilterLabels[filter]} ({tlcFilterCounts[filter]})
-              </button>
-            ))}
+      <div className="flowPanels">
+        {(['payments', 'raw', 'closes'] as const).map(name => (
+          <button key={name} aria-pressed={panel === name} onClick={() => setPanel(name)}>
+            {t.flow[name]}
+            <b>{panelCounts[name]}</b>
+            {name === 'closes' && !!counts?.forceCloseAttention && <span className="pill pillWarn">{t.tlcStatAttention} {counts.forceCloseAttention}</span>}
+          </button>
+        ))}
+        {!!counts?.unclaimedChannels && <span className="flowUnclaimed">
+          {t.tlcStatUnclaimed} {formatCkbBalance(counts.unclaimedShannons)} CKB · {t.tlcStatUnclaimedSplit(counts.unclaimedChannels)}
+        </span>}
+      </div>
+      <div hidden={panel !== 'payments'}>
+        {data ? (
+          <PaymentFlows payments={data.payments} onCheck={onCheck} onTrace={onTrace} />
+        ) : (
+          <div className="flowEmpty">
+            {!nodesCount ? t.noNodesHint : scanState.status === 'scanning'
+              ? t.tlcScanning(scanProgress.completed, scanProgress.total) : t.tlcNotScanned}
           </div>
-        </div>
-        <div className="cardBody">
-          {tlcRows.length ? (
-            <div style={{ maxHeight: 560, overflow: 'auto' }}>
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>{t.tlcColLevel}</th>
-                    <th>{t.tlcColNode}</th>
-                    <th>{t.tlcColChannel}</th>
-                    <th>{t.tlcColTlc}</th>
-                    <th>{t.tlcColAmount}</th>
-                    <th>{t.tlcColExpiry}</th>
-                    <th>{t.tlcColLocation}</th>
-                    <th>{t.tlcColAssessment}</th>
-                    <th>{t.tlcColPaymentHash}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {tlcRows.slice(0, TLC_ROWS_LIMIT).map((row) => (
-                    <TlcMonitorTlcRow key={row.tlc.key} row={row} now={now} />
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <div className="muted">{data ? t.tlcEmpty : t.tlcNotScanned}</div>
-          )}
-          {tlcRows.length > TLC_ROWS_LIMIT ? (
-            <div className="smallNote" style={{ marginTop: 8 }}>
-              {t.tlcRowsTruncated(TLC_ROWS_LIMIT, tlcRows.length)}
-            </div>
-          ) : null}
-        </div>
-      </section>
+        )}
+      </div>
 
-      <section className="card">
-        <div className="cardHeader">
-          <div className="cardTitle">{t.fcTableTitle}</div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            {FORCE_CLOSE_ROW_FILTERS.map((filter) => (
-              <button
-                key={filter}
-                className={fcFilter === filter ? 'btn' : 'btn btnGhost'}
-                style={SMALL_BUTTON_STYLE}
-                onClick={() => setFcFilter(filter)}
-              >
-                {t.fcFilterLabels[filter]} ({fcFilterCounts[filter]})
-              </button>
-            ))}
+      {panel === 'raw' && (
+        <section className="card">
+          <div className="cardHeader">
+            <div className="cardTitle">{t.tlcTableTitle}</div>
+            {counts && <span className="smallNote">{t.tlcStatDanger} {counts.tlcDanger} · {t.tlcStatOpenTlcs} {counts.tlcOpen} · {t.tlcStatOpenSplit(counts.tlcOffchain, counts.tlcOnchain)}</span>}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {TLC_ROW_FILTERS.map((filter) => (
+                <button
+                  key={filter}
+                  className={tlcFilter === filter ? 'btn' : 'btn btnGhost'}
+                  style={SMALL_BUTTON_STYLE}
+                  onClick={() => setTlcFilter(filter)}
+                >
+                  {t.tlcFilterLabels[filter]} ({tlcFilterCounts[filter]})
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
-        <div className="cardBody">
-          {fcRows.length ? (
-            <div style={{ maxHeight: 640, overflow: 'auto' }}>
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>{t.tlcColLevel}</th>
-                    <th>{t.tlcColNode}</th>
-                    <th>{t.tlcColChannel}</th>
-                    <th>{t.fcColInitiator}</th>
-                    <th>{t.fcColResult}</th>
-                    <th>{t.fcColCommitment}</th>
-                    <th>{t.fcColClaimable}</th>
-                    <th>{t.fcColRemaining}</th>
-                    <th>{t.fcColActions}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {fcRows.slice(0, FORCE_CLOSE_ROWS_LIMIT).map((row) => (
-                    <ForceCloseMonitorRow
-                      key={row.channel.key}
-                      row={row}
-                      now={now}
-                      expanded={expanded.has(row.channel.key)}
-                      onToggle={() => toggleExpanded(row.channel.key)}
-                      onCheck={() => onCheck([row.channel], 'force')}
-                      onTrace={() => onTrace(row.channel)}
-                    />
-                  ))}
-                </tbody>
-              </table>
+          <div className="cardBody">
+            {tlcRows.length ? (
+              <div style={{ maxHeight: 560, overflow: 'auto' }}>
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>{t.tlcColLevel}</th>
+                      <th>{t.tlcColNode}</th>
+                      <th>{t.tlcColChannel}</th>
+                      <th>{t.tlcColTlc}</th>
+                      <th>{t.tlcColAmount}</th>
+                      <th>{t.tlcColExpiry}</th>
+                      <th>{t.tlcColLocation}</th>
+                      <th>{t.tlcColAssessment}</th>
+                      <th>{t.tlcColPaymentHash}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {tlcRows.slice(0, TLC_ROWS_LIMIT).map((row) => (
+                      <TlcMonitorTlcRow key={row.tlc.key} row={row} now={now} />
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="muted">{data ? t.tlcEmpty : t.tlcNotScanned}</div>
+            )}
+            {tlcRows.length > TLC_ROWS_LIMIT ? (
+              <div className="smallNote" style={{ marginTop: 8 }}>
+                {t.tlcRowsTruncated(TLC_ROWS_LIMIT, tlcRows.length)}
+              </div>
+            ) : null}
+          </div>
+        </section>
+      )}
+
+      {panel === 'closes' && (
+        <section className="card">
+          <div className="cardHeader">
+            <div className="cardTitle">{t.fcTableTitle}</div>
+            {counts && <span className="smallNote">{t.tlcStatUnclaimed} {formatCkbBalance(counts.unclaimedShannons)} CKB · {t.tlcStatUnclaimedSplit(counts.unclaimedChannels)}</span>}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {FORCE_CLOSE_ROW_FILTERS.map((filter) => (
+                <button
+                  key={filter}
+                  className={fcFilter === filter ? 'btn' : 'btn btnGhost'}
+                  style={SMALL_BUTTON_STYLE}
+                  onClick={() => setFcFilter(filter)}
+                >
+                  {t.fcFilterLabels[filter]} ({fcFilterCounts[filter]})
+                </button>
+              ))}
             </div>
-          ) : (
-            <div className="muted">{data ? t.fcEmpty : t.tlcNotScanned}</div>
-          )}
-          {fcRows.length > FORCE_CLOSE_ROWS_LIMIT ? (
-            <div className="smallNote" style={{ marginTop: 8 }}>
-              {t.tlcRowsTruncated(FORCE_CLOSE_ROWS_LIMIT, fcRows.length)}
-            </div>
-          ) : null}
-        </div>
-      </section>
+          </div>
+          <div className="cardBody">
+            {fcRows.length ? (
+              <div style={{ maxHeight: 640, overflow: 'auto' }}>
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>{t.tlcColLevel}</th>
+                      <th>{t.tlcColNode}</th>
+                      <th>{t.tlcColChannel}</th>
+                      <th>{t.fcColInitiator}</th>
+                      <th>{t.fcColResult}</th>
+                      <th>{t.fcColCommitment}</th>
+                      <th>{t.fcColClaimable}</th>
+                      <th>{t.fcColRemaining}</th>
+                      <th>{t.fcColActions}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {fcRows.slice(0, FORCE_CLOSE_ROWS_LIMIT).map((row) => (
+                      <ForceCloseMonitorRow
+                        key={row.channel.key}
+                        row={row}
+                        now={now}
+                        expanded={expanded.has(row.channel.key)}
+                        onToggle={() => toggleExpanded(row.channel.key)}
+                        onCheck={() => onCheck([row.channel], 'force')}
+                        onTrace={() => onTrace(row.channel)}
+                      />
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="muted">{data ? t.fcEmpty : t.tlcNotScanned}</div>
+            )}
+            {fcRows.length > FORCE_CLOSE_ROWS_LIMIT ? (
+              <div className="smallNote" style={{ marginTop: 8 }}>
+                {t.tlcRowsTruncated(FORCE_CLOSE_ROWS_LIMIT, fcRows.length)}
+              </div>
+            ) : null}
+          </div>
+        </section>
+      )}
     </div>
   )
 }

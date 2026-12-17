@@ -1,0 +1,138 @@
+import { formatChannelAmount } from '../src/lib/ckb'
+import { fetchNodeSummary, runWithConcurrency, scanTlcNodes } from '../src/lib/monitorScan'
+import {
+  buildTlcMonitorData, isAttention, isForceClosePhase, matchesPaymentFilter, settlementOutcome,
+  type ForceCloseRow, type PaymentGroup, type RouteChannel, type TlcRow,
+} from '../src/lib/tlcMonitor'
+import type { Options } from './options'
+import { checkChannels, fiberClient } from './rpc'
+
+function leg(row: TlcRow | null) {
+  if (!row) return null
+  const { channel, tlc, check, assessment } = row
+  return {
+    channelId: channel.channelId, peer: channel.peer, peerName: channel.peerName ?? null,
+    tlcId: tlc.id, direction: tlc.direction,
+    forwardingChannelId: tlc.forwardingChannelId, forwardingTlcId: tlc.forwardingTlcId,
+    amount: tlc.amount, asset: channel.isUdt ? 'UDT' : 'CKB',
+    displayAmount: formatChannelAmount(tlc.amount, channel.isUdt),
+    expiryMs: tlc.expiryMs, timeLeftMs: assessment.timeLeftMs,
+    phase: assessment.phase, severity: assessment.severity, reasons: assessment.reasons,
+    offchain: { status: tlc.code || null, progress: tlc.progress, channelState: channel.stateName },
+    onchain: {
+      status: check?.status ?? 'notChecked',
+      error: check?.error ?? null, channelStatus: check?.report?.status ?? null,
+      outcome: settlementOutcome(row), settlementTxHash: assessment.settledTxHash,
+      commitmentTxHash: check?.report?.commitmentTxHash ?? null,
+      claimableAtMs: assessment.claimableAt, fundingOutpoint: channel.outpoint,
+    },
+  }
+}
+
+function routeChannel(side: RouteChannel | null) {
+  if (!side) return null
+  const { channelId, channel, source, check } = side
+  if (!channel) return { channelId, source, found: false }
+  return {
+    channelId, source, found: true, stateName: channel.stateName, stateFlags: channel.stateFlags,
+    phase: channel.phase, initiator: channel.initiator, enabled: channel.enabled,
+    peer: channel.peer, peerName: channel.peerName ?? null, peerConnected: channel.peerConnected,
+    asset: channel.isUdt ? 'UDT' : 'CKB',
+    localBalance: channel.localBalance, remoteBalance: channel.remoteBalance,
+    offeredTlcBalance: channel.offeredTlcBalance, receivedTlcBalance: channel.receivedTlcBalance,
+    pendingTlcCount: channel.tlcs.length,
+    onchain: {
+      status: check?.status ?? 'notChecked', channelStatus: check?.report?.status ?? null,
+      fundingOutpoint: channel.outpoint, commitmentTxHash: check?.report?.commitmentTxHash ?? null,
+      checkedAtMs: check?.checkedAt ?? null, error: check?.error ?? null,
+    },
+  }
+}
+
+function payment(group: PaymentGroup) {
+  return {
+    paymentHash: group.hash || null, severity: group.severity,
+    paidAtRisk: group.paidAtRisk, hasForwarding: group.hasForwarding, tlcCount: group.rows.length,
+    routes: group.routes.map(route => ({
+      node: route.first.channel.nodeName, chainHash: route.first.channel.chainHash,
+      severity: route.severity, verdict: route.verdict, expiryDeltaMs: route.expiryDeltaMs,
+      upstreamChannel: routeChannel(route.upstreamChannel), downstreamChannel: routeChannel(route.downstreamChannel),
+      inbound: leg(route.inbound), outbound: leg(route.outbound),
+      unknown: route.first.tlc.direction === 'unknown' ? leg(route.first) : undefined,
+    })),
+  }
+}
+
+function forceClose({ channel, check, assessment }: ForceCloseRow) {
+  return {
+    node: channel.nodeName, chainHash: channel.chainHash, channelId: channel.channelId,
+    fundingOutpoint: channel.outpoint, initiator: channel.initiator,
+    asset: channel.isUdt ? 'UDT' : 'CKB', channelPhase: channel.phase,
+    paymentHashes: [...new Set(channel.tlcs.map(tlc => tlc.paymentHash.toLowerCase()).filter(Boolean))],
+    commitmentTxHash: check?.report?.commitmentTxHash ?? null,
+    settlementTxHashes: check?.report?.steps.map(step => step.txHash) ?? [],
+    ...assessment,
+  }
+}
+
+function result(options: Options, scannedAt: number, failed: number, incomplete: boolean, alert: boolean, data: object) {
+  const status = failed === options.nodes.length ? 'failed' : failed || incomplete ? 'partial' : 'complete'
+  const exitCode = status === 'failed' ? 1 : status === 'partial' ? 3 : alert ? 4 : 0
+  return {
+    exitCode,
+    output: { schemaVersion: 1, command: options.command, status, scannedAtMs: scannedAt, ...data },
+  }
+}
+
+export async function run(options: Options) {
+  const rpc = fiberClient(options.timeoutMs)
+  if (options.command === 'overview') {
+    const scannedAt = Date.now()
+    const nodes = await runWithConcurrency(options.nodes, 10, async node => {
+      const { nodeInfo, ...summary } = await fetchNodeSummary(node, rpc)
+      return {
+        ...summary, nodeName: node.name,
+        chainHash: typeof nodeInfo?.chain_hash === 'string' ? nodeInfo.chain_hash : null,
+        version: typeof nodeInfo?.version === 'string' ? nodeInfo.version : null,
+      }
+    })
+    const failed = nodes.filter(n => !n.ok).length
+    return result(options, scannedAt, failed, false, false, { nodes, counts: { nodes: nodes.length, failed } })
+  }
+
+  const scan = await scanTlcNodes(options.nodes, new Map(), undefined, rpc, options.hash)
+  const { checks, coverage } = await checkChannels(scan.channels, options)
+  const assessedAtMs = Date.now()
+  const data = buildTlcMonitorData(scan, checks, assessedAtMs, options.windowMinutes * 60_000)
+  const closes = options.command === 'force-close'
+  const groups = data.payments.filter(g => closes
+    ? g.rows.some(r => isForceClosePhase(r.channel.phase))
+    : !options.hash || g.hash === options.hash)
+  const selected = groups.filter(g => matchesPaymentFilter(g, options.filter))
+  const failed = scan.nodes.filter(n => !n.ok)
+  const peerErrors = scan.nodes.filter(n => n.peerError).map(n => ({ node: n.nodeName, error: n.peerError }))
+  const counts = {
+    nodes: scan.nodes.length, failedNodes: failed.length,
+    payments: groups.length, matchedPayments: selected.length,
+    paidAtRisk: groups.filter(g => g.paidAtRisk).length,
+    possibleLoss: groups.filter(g => g.routes.some(r => r.verdict === 'mismatch')).length,
+    danger: groups.filter(g => g.severity === 'danger').length,
+    attention: groups.filter(g => isAttention(g.severity)).length,
+    forceCloseAttention: data.counts.forceCloseAttention,
+    unclaimedShannons: data.counts.unclaimedShannons.toString(),
+  }
+  const alert = options.failOn === 'risk' ? counts.paidAtRisk > 0 :
+    options.failOn === 'danger' ? counts.danger > 0 :
+    options.failOn === 'attention' && counts.attention + counts.forceCloseAttention > 0
+  return result(options, scan.scannedAt, failed.length, coverage.issues.length + peerErrors.length > 0, alert, {
+    assessedAtMs, windowMinutes: options.windowMinutes, filter: options.filter,
+    paymentHash: options.hash,
+    found: options.hash ? (groups.length > 0 ? true : failed.length ? null : false) : undefined,
+    counts, onchain: coverage,
+    nodes: options.summary ? undefined : scan.nodes,
+    nodeErrors: failed.map(n => ({ node: n.nodeName, error: n.error })),
+    peerErrors,
+    payments: !closes && !options.summary ? selected.map(payment) : undefined,
+    forceCloses: closes && !options.summary ? data.forceCloseRows.map(forceClose) : undefined,
+  })
+}
