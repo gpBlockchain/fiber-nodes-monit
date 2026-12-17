@@ -1,6 +1,18 @@
-import type { InspectionFinding } from './tlcInspection'
+import type { Translations } from './i18n'
+import type { InspectionFinding, TlcInspection } from './tlcInspection'
 
 export type NoticeLevel = 'loss' | 'risk' | 'review' | 'clear' | 'error'
+
+export function processingNotes(counts: TlcInspection['counts'], labels: Translations['inspection']) {
+  const notes: string[] = []
+  const add = (count: number, format: (n: number) => string) => {
+    if (Number.isSafeInteger(count) && count > 0) notes.push(format(count))
+  }
+  add(counts.endsRefundedPayments, labels.endsRefunded)
+  add(counts.offchainCompletedPayments, labels.offchainCompleted)
+  add(counts.emptyTlcPayments, labels.emptyTlc)
+  return notes
+}
 
 export function summarizeInspection(
   counts: { paidAtRisk: number; possibleLoss: number },

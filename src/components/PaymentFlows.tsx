@@ -4,7 +4,7 @@ import { copyToClipboard } from '../lib/clipboard'
 import { shorten } from '../lib/format'
 import { useT, type Translations } from '../lib/i18n'
 import type { InspectionFinding, TlcInspection } from '../lib/tlcInspection'
-import { summarizeInspection } from '../lib/inspectionSummary'
+import { processingNotes, summarizeInspection } from '../lib/inspectionSummary'
 import {
   checkKeyOf, formatDurationShort, isAttention, isForceClosePhase, isOnchainTlcPhase,
   matchesPaymentFilter, paymentFilters, settlementOutcome, type PaymentFilter,
@@ -166,21 +166,21 @@ function Evidence({ row, onTrace }: { row: TlcRow; onTrace: FlowActions['onTrace
 
 type SideProps = { expanded: boolean; onTrace: FlowActions['onTrace'] }
 
-function LegView({ row, expanded, onTrace, completed }: SideProps & { row: TlcRow; completed: boolean }) {
+function LegView({ row, expanded, onTrace, route }: SideProps & { row: TlcRow; route: PaymentRoute }) {
   const t = useT()
   const { channel, tlc, assessment } = row
   const left = assessment.timeLeftMs
   const side = tlc.direction === 'inbound' ? t.flow.up : tlc.direction === 'outbound' ? t.flow.down : t.flow.unknown
   const attention = isAttention(assessment.severity)
   const onchain = isOnchainTlcPhase(assessment.phase)
-  const ended = assessment.forwarding?.outcome === 'forwardingEnded' || assessment.forwarding?.outcome === 'tlcLookupEmpty'
+  const removalConfirmed = route.severity === 'ok' && tlc.progress === 'removed'
   const reasons = assessment.reasons.map(reason =>
     assessment.forwarding?.outcome === 'paid' && reason.startsWith('inbound') ? t.flow.verifyIncome : t.tlcReasonLabels[reason])
   return (
     <div className="flowLeg" data-level={assessment.severity}>
       <div className="flowSide">
         <strong>{side}</strong>
-        <Peer channel={channel} completed={completed} />
+        <Peer channel={channel} completed={route.verdict === 'cooperativeClosed'} />
         <span title={channel.channelId}>#{tlcNumber(tlc.id)}</span>
       </div>
       <ChannelLine channel={channel} />
@@ -194,8 +194,8 @@ function LegView({ row, expanded, onTrace, completed }: SideProps & { row: TlcRo
       </div>
       <div className="flowState" data-active={!onchain}>
         <span>{t.flow.off}</span>
-        <div title={tlc.code || '—'}>{completed || ended ? t.flow.removalConfirmed : offchainLabel(row, t)}
-          {!completed && !ended && !onchain && tlc.progress !== 'active' ? ` · ${t.flow.unknownResult}` : null}
+        <div title={tlc.code || '—'}>{removalConfirmed ? t.flow.removalConfirmed : offchainLabel(row, t)}
+          {!removalConfirmed && !onchain && tlc.progress !== 'active' ? ` · ${t.flow.unknownResult}` : null}
         </div>
       </div>
       <div className="flowState" data-active={onchain}>
@@ -256,7 +256,6 @@ function RouteView({ route, expanded, onTrace }: SideProps & { route: PaymentRou
   const { first, inbound, outbound, expiryDeltaMs, severity, verdict } = route
   const { channel } = first
   const atRisk = verdict === 'paidUnverified' || verdict === 'mismatch'
-  const completed = verdict === 'cooperativeClosed'
   const paired = inbound && outbound
   const network = channel.chainHash && detectNetworkByChainHash(channel.chainHash)
   const delta = expiryDeltaMs == null || expiryDeltaMs === 0 ? '0'
@@ -264,20 +263,22 @@ function RouteView({ route, expanded, onTrace }: SideProps & { route: PaymentRou
   return (
     <div className={`flowRoute${paired ? ' flowPaired' : ''}`} data-level={severity}>
       {outbound && !inbound ? <Gap route={route} upstream expanded={expanded} onTrace={onTrace} /> :
-        <LegView row={first} completed={completed} expanded={expanded} onTrace={onTrace} />}
+        <LegView row={first} route={route} expanded={expanded} onTrace={onTrace} />}
       <div className="flowRelay">
         <div className="flowNode">
           <span>{paired ? t.flow.relay : t.flow.node}</span>
           <b title={channel.nodeName}>{channel.nodeName}</b>
         </div>
         <strong className="flowVerdict">{t.flow.verdict[verdict]}</strong>
-        {completed && expanded && <span>{t.flow.completedNote}</span>}
+        {expanded && verdict === 'cooperativeClosed' && <span>{t.flow.completedNote}</span>}
+        {expanded && verdict === 'offchainCompleted' && <span>{t.flow.offchainNote}</span>}
+        {expanded && verdict === 'endsRefunded' && <span>{t.flow.endsRefundedNote}</span>}
         {route.nextHopRefund && <span>{route.nextHopRefund.node} · {t.flow.tx} <FlowHash value={route.nextHopRefund.txHash} /></span>}
         {atRisk && outbound && <b className="flowPaid">{t.flow.atRisk} {formatChannelAmount(outbound.tlc.amount, outbound.channel.isUdt)}</b>}
         {expiryDeltaMs != null && <span title={t.flow.deltaHint}>{t.flow.delta} {delta}</span>}
         {expanded && channel.chainHash && <span title={channel.chainHash}>{network === 'custom' ? shorten(channel.chainHash) : network}</span>}
       </div>
-      {outbound ? <LegView row={outbound} completed={completed} expanded={expanded} onTrace={onTrace} /> :
+      {outbound ? <LegView row={outbound} route={route} expanded={expanded} onTrace={onTrace} /> :
         inbound ? <Gap route={route} upstream={false} expanded={expanded} onTrace={onTrace} /> : <div />}
     </div>
   )
@@ -349,6 +350,7 @@ function InspectionSummary({ result, onSelect, onCloses, defaultExpanded }: Insp
   const [expanded, setExpanded] = useState(defaultExpanded)
   const { counts } = result
   const summary = summarizeInspection(counts, result.nodes.flatMap(node => node.findings), result.complete)
+  const notes = processingNotes(counts, labels)
   const nodes = showAll ? result.nodes : result.nodes.slice(0, 5)
   return (
     <section className="inspectionPanel" data-verdict={result.verdict}>
@@ -367,9 +369,9 @@ function InspectionSummary({ result, onSelect, onCloses, defaultExpanded }: Insp
           {expanded ? labels.hideDetails : labels.showDetails}
         </button>
       </header>
-      {(summary.reviews > 0 || counts.awaitingHtlcs > 0 || counts.emptyTlcPayments > 0) && <div className="inspectionFoot">
+      {(summary.reviews > 0 || counts.awaitingHtlcs > 0 || notes.length > 0) && <div className="inspectionFoot">
         {summary.reviews > 0 && <span>{labels.reviews(summary.reviews, summary.reviewPayments)}</span>}
-        {counts.emptyTlcPayments > 0 && <span>{labels.emptyTlc(counts.emptyTlcPayments)}</span>}
+        {notes.map(note => <span key={note}>{note}</span>)}
         {counts.awaitingHtlcs > 0 && <span>{labels.awaiting(counts.awaitingHtlcs)}</span>}
       </div>}
       {expanded && nodes.map((node, index) => (

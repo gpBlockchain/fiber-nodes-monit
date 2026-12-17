@@ -206,6 +206,41 @@ test('check and notification clear an acknowledged pair after verifying both coo
   assert.equal(unchecked.result.payments[0].routes[0].verdict, 'unverified')
 })
 
+test('two acknowledged removals on live zero-balance channels complete off-chain across CLI, CI and Discord', async t => {
+  const snapshot = forwardingSnapshot()
+  for (const [i, channel] of snapshot.channels.entries()) {
+    channel.pending_tlcs[0].status = { [i ? 'Outbound' : 'Inbound']: 'RemoveAckConfirmed' }
+    channel.received_tlc_balance = '0x0'
+  }
+  const { url } = await mockRpc(t, snapshot)
+  const args = ['--node', url, '--ckb-rpc', url + '/ckb']
+  const { code, result } = await invoke(['check', '--evidence', ...args])
+  assert.equal(code, 0)
+  assert.equal(result.verdict, 'clear')
+  assert.equal(result.counts.findings, 0)
+  assert.equal(result.counts.offchainCompletedPayments, 1)
+  assert.equal(result.counts.emptyTlcPayments, 0)
+  const [route] = result.payments[0].routes
+  assert.equal(route.verdict, 'offchainCompleted')
+  assert.equal(route.severity, 'ok')
+  assert.equal(route.inbound.onchain.outcome, 'unknown')
+  assert.equal(route.outbound.onchain.outcome, 'unknown')
+  const notice = await buildNotification(JSON.stringify(result), { CHECK_EXIT_CODE: '0', CHECK_OUTCOME: 'success' })
+  assert.equal(notice.alert, false)
+  assert.match(notice.content, /巡检正常/)
+  assert.match(notice.content, /链下处理完成 1 笔/)
+  assert.doesNotMatch(notice.content, /待核实|<@/)
+  const auto = await invoke(['tlc', ...args])
+  assert.equal(auto.result.onchain.selectedChannels, 2)
+  assert.equal(auto.result.payments[0].routes[0].verdict, route.verdict)
+  const unchecked = await invoke(['tlc', '--onchain', 'off', '--node', url])
+  assert.equal(unchecked.result.payments[0].routes[0].verdict, 'unverified')
+  snapshot.channels[0].received_tlc_balance = '0x1'
+  const locked = await invoke(['check', ...args])
+  assert.equal(locked.result.verdict, 'review')
+  assert.equal(locked.result.counts.offchainCompletedPayments, 0)
+})
+
 test('check requires complete live funding and peer evidence before returning clear', async t => {
   const snapshot = forwardingSnapshot()
   const { url, calls } = await mockRpc(t, snapshot)
