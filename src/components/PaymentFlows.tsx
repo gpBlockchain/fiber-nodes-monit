@@ -173,6 +173,7 @@ function LegView({ row, expanded, onTrace, completed }: SideProps & { row: TlcRo
   const side = tlc.direction === 'inbound' ? t.flow.up : tlc.direction === 'outbound' ? t.flow.down : t.flow.unknown
   const attention = isAttention(assessment.severity)
   const onchain = isOnchainTlcPhase(assessment.phase)
+  const ended = assessment.forwarding?.outcome === 'forwardingEnded'
   const reasons = assessment.reasons.map(reason =>
     assessment.forwarding?.outcome === 'paid' && reason.startsWith('inbound') ? t.flow.verifyIncome : t.tlcReasonLabels[reason])
   return (
@@ -193,8 +194,8 @@ function LegView({ row, expanded, onTrace, completed }: SideProps & { row: TlcRo
       </div>
       <div className="flowState" data-active={!onchain}>
         <span>{t.flow.off}</span>
-        <div title={tlc.code || '—'}>{completed ? t.flow.removalConfirmed : offchainLabel(row, t)}
-          {!completed && !onchain && tlc.progress !== 'active' ? ` · ${t.flow.unknownResult}` : null}
+        <div title={tlc.code || '—'}>{completed || ended ? t.flow.removalConfirmed : offchainLabel(row, t)}
+          {!completed && !ended && !onchain && tlc.progress !== 'active' ? ` · ${t.flow.unknownResult}` : null}
         </div>
       </div>
       <div className="flowState" data-active={onchain}>
@@ -220,17 +221,18 @@ function Gap({ route, upstream, expanded, onTrace }: SideProps & { route: Paymen
   const label = upstream ? t.flow.up : t.flow.down
   if (side?.channel) {
     const { channel, check } = side
+    const cleared = route.verdict === 'forwardingEnded' || route.verdict === 'outboundRefund'
     return (
       <div className="flowLeg flowReferenced">
         <div className="flowSide"><strong>{label}</strong><Peer channel={channel} /></div>
         <ChannelLine channel={channel} />
-        <div className="flowMissing">{t.flow.missing}{forwardingTlcId && ` #${tlcNumber(forwardingTlcId)}`}</div>
-        <div className="flowState"><span>{t.flow.off}</span>{t.flow.unknownResult}</div>
+        <div className="flowMissing">{cleared ? t.flow.middleTlc : t.flow.missing}{forwardingTlcId && ` #${tlcNumber(forwardingTlcId)}`}</div>
+        <div className="flowState"><span>{t.flow.off}</span>{cleared ? t.flow.noLockedTlc : t.flow.unknownResult}</div>
         <div className="flowState"><span>{t.flow.chain}</span>
           {check?.status === 'done' && check.report?.status === 'settled' ? t.flow.noProof : channelChainLabel(channel, check, t)}
         </div>
         {expanded && <div className="flowEvidence">
-          <div>{t.flow.linked}</div>
+          <div>{cleared ? t.flow.clearedNote : t.flow.linked}</div>
           <ChannelDetails channel={channel} check={check} onTrace={onTrace} />
         </div>}
       </div>
