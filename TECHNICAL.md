@@ -114,8 +114,10 @@
 CKB 链交互与 **LN commitment** 解析 / 追踪：
 
 - `callCkbRpc`：通过 **`POST /api/rpc`** 将请求转到 body 中的 CKB `url`（与 Fiber 共用同一代理，不依赖 Fiber token）
-- `fetchAndParseTx`、`getLnTxTrace`、`parseLockArgs` / `parseWitness`（含 v2）等：供 Commitment Lock 视图使用
-- `parseWitnessV2(hex, paymentHashLen = 20)`：结算 witness 中 HTLC 的 payment hash 默认按 20 字节截断；lock args 为 58 字节且 features 字节 bit 0 置位时为 32 字节
+- `parseCommitmentInput` 是 Commitment Lock 追踪、手动解析和 TLC 结算巡检共用的解码入口。页面上的 V1、V2 表示 Witness 格式，锁参数里的 commitment 编号按大端读取。
+  - [旧版 V1](https://github.com/nervosnetwork/fiber-scripts/blob/ba2c0e3d80c26a5b986977ec05ee06942e4682b7/contracts/commitment-lock/src/main.rs#L142-L157) 的锁参数为 36 或 56 字节，Witness 只有一个 unlock type。V2 使用 unlock count，按[合约的 HTLC 布局](https://github.com/nervosnetwork/fiber-scripts/blob/7d112d9c51e047a7e5bbaa7ea7f7fec3c28bae71/contracts/commitment-lock/src/main.rs#L83-L113)从被花费的锁参数选择哈希长度，显式传给 `parseWitnessV2`。
+  - 57 字节锁参数对应 85 字节 HTLC，Payment Hash 仅含前 20 字节。58 字节锁参数且 `args[57] == 0x01` 对应 97 字节 HTLC，含完整 32 字节 Payment Hash。`args[56]` 是独立的结算标记，`args[28..36]` 是大端 commitment 编号。
+  - 未知功能字节、数据截断、字段越界和多余字节都会导致解析失败。追踪展示错误，TLC 巡检将该步骤标为 `parsed: false`。测试网区块 23285381 的回归样本位于 `tests/fixtures/commitment-lock-testnet.json`。
 - `traceCommitmentSettlement(rpcUrl, commitmentCodeHash, fundingOutPoint, knownCommitmentTxHash, previous?)`：供 TLC 监控使用，返回 `CommitmentSettlementReport`
   - funding cell 仍未花费 → `fundingLive`（同时查询已知 commitment 交易的状态，`unknown` / `rejected` 视为丢失）；找不到已确认的 funding 交易 → `fundingUnknown`
   - 花费 funding 的交易没有 commitment lock 输出 → `cooperative`
@@ -126,6 +128,10 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
 - `resolveNetworkConfig`：内置 testnet / mainnet 默认 RPC 与默认 commitment code hash；支持 custom RPC + 自定义 code hash
 
 ### 只读 CLI 和共享扫描
+
+`./fiber-monitor check` 与网页的一键巡检共用 `src/lib/tlcInspection.ts`。两端在获取完整的 Fiber 快照和链上结果后调用 `inspectTlcSafety`，按节点汇总危险、警告、数据不完整、待核实和未发现风险。数据完整性独立计算，节点失败不会掩盖另一节点的风险。检查范围包括转发记录引用的通道和没有 TLC 的强关通道。完整检查之外的普通扫描继续沿用原来的筛选与退出码。
+
+巡检在现有支付和强关判定上检查未结 TLC 的对端连接、通道启用配置、转发到期顺序、CKB 出入金额和链上未匹配的 HTLC。转发未匹配但已有出站退款凭据时，保留原始支付记录，不重复提示疑似亏损。节点未返回的历史支付不在巡检范围内。
 
 - `fiber-monitor` 使用项目的 tsx 加载 `cli/main.ts`。`cli/options.ts` 解析节点、筛选和阈值，`cli/rpc.ts` 直连 Fiber 与 CKB，`cli/report.ts` 生成版本化 JSON。参见 [命令示例和退出码](README.md#agent-只读-cli)。
 - `src/lib/monitorScan.ts` 包含 `runWithConcurrency`、`fetchNodeSummary` 和 `scanTlcNodes`。网页默认通过 `callFiberRpc` 调用代理，CLI 注入有超时的直接传输函数。两者复用节点归一化和同链对端名称匹配。节点并发为 10，链上追踪并发为 4。
@@ -299,9 +305,9 @@ Node 端的 Fiber JSON-RPC 代理：
 
 1. 用户选择 CKB 网络（testnet / mainnet / custom）并可选自定义 RPC、commitment code hash
 2. 输入链上交易哈希后触发 `onFetchTrace`：
-   - 通过 `ckb.ts` 的 `callCkbRpc` 拉取交易，解析 lock args 与 witness
-   - 调用 `getLnTxTrace` 生成逐步追踪列表，更新 `ctTraceItems` / `ctTraceState`
-3. 支持在未拉取交易的情况下，手动粘贴 lock args + witness 做本地解析（v1 / v2）
+   - `getLnTxTrace` 通过 `callCkbRpc` 查询交易。每步由 commitment code hash 定位输出，`findSpendingTx` 校验后续交易花费的 tx hash 与输出索引。解码时使用 `inputs[i].previous_output` 所指的锁参数和 `witnesses[i]`，并复用前一步已拿到的输出。
+   - 追踪结果更新 `ctTraceItems` / `ctTraceState`。结算表按 witness 内的零基索引将 unlock 对应到 HTLC，保留原始金额和毫秒时间戳。交易追踪有资产类型时额外显示 CKB 或 UDT 单位。
+3. 手动解析区预填首个匹配的 Commitment Lock 输入并标注交易序号。也可以直接粘贴 lock args 和 witness 做本地解析（V1 / V2）。
 4. 「查找关联通道」扫描监控节点的 `node_info` 和 `list_channels(include_closed: true)`。仅按输入哈希查找时，匹配 `channel_outpoint` 的 funding 交易哈希，或通道记录中的 `shutdown_transaction_hash` / `latest_commitment_transaction_hash`。Transaction Trace 完成后还将每笔 trace 交易哈希和输入花费的完整 outpoint 纳入匹配：完整 funding outpoint 优先；若 trace 花费某 funding 交易的一个输出，不把同笔交易的其他 channel 输出误判为命中；已知 commitment 哈希也可通过 trace 输入的前序交易哈希命中。并发上限 10，单节点失败不影响其他节点；testnet/mainnet 只展示同网络节点。关联结果展示 channel ID、outpoint、状态、对端公钥和当前 `default_funding_lock_script` 地址；同一锁脚本若出现在 trace 输入/输出，单列地址线索。地址线索不推断通道归属或收款权。
 
 5. 关联结果保留命中节点本次返回的完整 channel 对象。展示层遍历实际字段，金额换算、规范化 outpoint 和节点地址作为附加信息，不覆盖 RPC 原值。交易序号链接复用第 4 步的匹配规则逐笔计算，不再请求节点。
@@ -315,6 +321,8 @@ Node 端的 Fiber JSON-RPC 代理：
 ### 10. TLC 监控视图
 
 入口：顶部导航「🛡 TLC 监控」或 `/?view=tlcMonitor`。首次进入时自动扫描一次，之后点「扫描全部节点」手动扫描，或开启自动重扫。
+
+Dashboard 和 TLC 监控页的「一键巡检 TLC」调用 `runTlcScan(true)`，以 `force` 模式重新核对本次所有关联通道。巡检等待全部链上请求结束，拒绝采用早于本次扫描的缓存作为完整凭据。更换节点、修改自定义链 RPC 或启动新的普通扫描后不再展示旧巡检结论。
 
 1. `runTlcScan` 使用 `runWithConcurrency(nodes, 10, …)`，每个节点由 `scanNodeForTlcMonitor` 并行调用 `node_info` 和 `list_channels`（`include_closed: true`），失败的节点单独记录、不影响其他节点
 2. 每个 channel 经 `buildMonitoredChannel` 归类。存在关联对端时，每节点调用一次 `list_peers`，公钥忽略十六进制大小写和前缀，旧版 `peer_id` 精确匹配。连接列表不全或失败时，无法核实的对端保留 `null` 并记录 `peerError`。全部完成后写入 `tlcScan`，并调用 `pruneTlcFirstSeen`。手动检查单笔或全部通道时也核对普通通道的 funding，存活时不查询未广播的 commitment 哈希

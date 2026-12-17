@@ -104,6 +104,7 @@ async function mockRpc(t: TestContext, snapshot?: { channels: unknown[]; peers?:
 test('CLI rejects bad arguments before contacting nodes', () => {
   const node = ['--node', 'http://127.0.0.1:8227']
   for (const args of [['payment', '0x1234'], ['--onchain', 'maybe'], ['--window-minutes', '0'],
+    ['check', '--onchain', 'off'], ['check', '--fail-on', 'danger'], ['check', '--filter', 'open'],
     ['--timeout-ms', '-1'], ['--filter', 'bad'], ['--node', 'http://127.0.0.1:8227'], ['--token', testToken]]) {
     assert.throws(() => parseOptions([...args, ...node]))
   }
@@ -149,6 +150,114 @@ function openChannels() {
     offered_tlc_balance: '0x0', received_tlc_balance: '0x123',
   }))
 }
+
+function forwardingSnapshot() {
+  const channels = openChannels()
+  const now = Date.now()
+  channels.forEach((c, i) => {
+    c.enabled = true
+    c.pending_tlcs[0].expiry = hex(now + (12 - 4 * i) * 3_600_000)
+  })
+  return { channels, peers: channels.map(c => ({ pubkey: c.pubkey })) }
+}
+
+test('check requires complete live funding and peer evidence before returning clear', async t => {
+  const snapshot = forwardingSnapshot()
+  const { url, calls } = await mockRpc(t, snapshot)
+  const args = ['check', '--node', 'relay=' + url, '--ckb-rpc', url + '/ckb']
+  const { code, result } = await invoke(args)
+  assert.equal(code, 0)
+  assert.equal(result.verdict, 'clear')
+  assert.equal(result.status, 'complete')
+  assert.equal(result.onchain.mode, 'all')
+  assert.equal(result.counts.openTlcs, 2)
+  assert.equal(result.counts.checkedChannels, 2)
+  assert.deepEqual(result.nodes[0].findings, [])
+  assert.equal(calls.filter(c => c.method === 'get_live_cell').length, 2)
+  snapshot.peers.pop()
+  const offline = await invoke(args)
+  assert.equal(offline.code, 4)
+  assert.equal(offline.result.verdict, 'warning')
+  assert.equal(offline.result.nodes[0].findings[0].paymentHash, paymentHash)
+  assert.equal(offline.result.nodes[0].findings[0].reason, 'peerDisconnected')
+  const unknown = await invoke(['check', '--node', url + '/no-peers', '--ckb-rpc', url + '/ckb'])
+  assert.equal(unknown.code, 3)
+  assert.equal(unknown.result.verdict, 'incomplete')
+  assert.equal(unknown.result.nodes[0].findings[0].reason, 'peerListMissing')
+})
+
+test('check distinguishes a missing TLC from loss and a missing channel from a complete scan', async t => {
+  const snapshot = forwardingSnapshot()
+  snapshot.channels[1].pending_tlcs = []
+  const { url } = await mockRpc(t, snapshot)
+  const args = ['check', '--node', url, '--ckb-rpc', url + '/ckb']
+  const review = await invoke(args)
+  assert.equal(review.code, 4)
+  assert.equal(review.result.verdict, 'review')
+  assert.equal(review.result.nodes[0].findings[0].reason, 'unmatched')
+  assert.equal(review.result.nodes[0].findings[0].upstreamChannelId, hash(1))
+  assert.equal(review.result.nodes[0].findings[0].downstreamChannelId, hash(2))
+  assert.equal(review.result.counts.paidAtRisk, 0)
+  snapshot.channels.pop()
+  const missing = await invoke(args)
+  assert.equal(missing.code, 3)
+  assert.equal(missing.result.verdict, 'incomplete')
+  assert.equal(missing.result.nodes[0].findings[0].reason, 'channelMissing')
+})
+
+test('check flags expiry order and native amount shortfalls without counting a proven loss', async t => {
+  const snapshot = forwardingSnapshot()
+  const [up, down] = snapshot.channels
+  up.pending_tlcs[0].expiry = down.pending_tlcs[0].expiry
+  up.pending_tlcs[0].amount = '0x20000000000000'
+  down.pending_tlcs[0].amount = '0x20000000000001'
+  down.enabled = false
+  const { url } = await mockRpc(t, snapshot)
+  const { code, result } = await invoke(['check', '--node', url, '--ckb-rpc', url + '/ckb'])
+  assert.equal(code, 4)
+  assert.equal(result.verdict, 'warning')
+  assert.equal(result.counts.possibleLoss, 0)
+  assert.deepEqual(result.nodes[0].findings.map((f: { reason: string }) => f.reason),
+    ['expiryOrder', 'amountShortfall', 'channelDisabled'])
+})
+
+test('check retains confirmed danger when another node fails and respects summary mode', async t => {
+  const { url } = await mockRpc(t)
+  const args = ['check', '--node', 'relay=' + url, '--ckb-rpc', url + '/ckb']
+  const { code, result } = await invoke([...args, '--node', 'offline=' + url + '/error'])
+  assert.equal(code, 3)
+  assert.equal(result.verdict, 'danger')
+  assert.equal(result.status, 'partial')
+  assert.equal(result.nodes[0].node, 'relay')
+  assert.equal(result.nodes[0].findings[0].reason, 'mismatch')
+  assert.equal(result.nodes[1].verdict, 'incomplete')
+  const summary = await invoke([...args, '--summary'])
+  assert.equal(summary.code, 4)
+  assert.equal(summary.result.counts.possibleLoss, 1)
+  assert.equal(summary.result.nodes[0].findingCount, 1)
+  assert.equal(summary.result.nodes[0].findings, undefined)
+})
+
+test('check distinguishes empty scans, malformed channels, unavailable chain and total failure', async t => {
+  const snapshot: { channels: unknown[] } = { channels: [] }
+  const { url } = await mockRpc(t, snapshot)
+  const args = ['check', '--node', url]
+  const empty = await invoke(args)
+  assert.equal(empty.code, 0)
+  assert.equal(empty.result.counts.tlcs, 0)
+  snapshot.channels.push({ channel_id: hash(1), state: 'ChannelReady' })
+  const malformed = await invoke(args)
+  assert.equal(malformed.code, 3)
+  assert.equal(malformed.result.verdict, 'incomplete')
+  const unavailable = await invoke(['check', '--node', url + '/error'])
+  assert.equal(unavailable.code, 1)
+  assert.equal(unavailable.result.verdict, 'incomplete')
+  const active = await mockRpc(t, forwardingSnapshot())
+  const chain = await invoke(['check', '--node', active.url])
+  assert.equal(chain.code, 3)
+  assert.equal(chain.result.verdict, 'incomplete')
+  assert.equal(chain.result.counts.checkedChannels, 0)
+})
 
 test('a payment keeps the channel referenced by a missing TLC and checks funding without leaking local commitments', async t => {
   const channels = openChannels()

@@ -1,5 +1,6 @@
 import { formatChannelAmount } from '../src/lib/ckb'
 import { fetchNodeSummary, runWithConcurrency, scanTlcNodes } from '../src/lib/monitorScan'
+import { inspectTlcSafety } from '../src/lib/tlcInspection'
 import {
   buildTlcMonitorData, isAttention, isForceClosePhase, matchesPaymentFilter, settlementOutcome,
   type ForceCloseRow, type PaymentGroup, type RouteChannel, type TlcRow,
@@ -120,6 +121,24 @@ export async function run(options: Options) {
     attention: groups.filter(g => isAttention(g.severity)).length,
     forceCloseAttention: data.counts.forceCloseAttention,
     unclaimedShannons: data.counts.unclaimedShannons.toString(),
+  }
+  if (options.command === 'check') {
+    const inspection = inspectTlcSafety(scan, checks, data)
+    return result(options, scan.scannedAt, failed.length, !inspection.complete, inspection.verdict !== 'clear', {
+      assessedAtMs, windowMinutes: options.windowMinutes, verdict: inspection.verdict,
+      counts: {
+        nodes: counts.nodes, failedNodes: counts.failedNodes,
+        incompleteNodes: inspection.nodes.filter(n => !n.complete).length,
+        findings: inspection.nodes.reduce((sum, n) => sum + n.findings.length, 0),
+        payments: counts.payments, paidAtRisk: counts.paidAtRisk, possibleLoss: counts.possibleLoss,
+        tlcs: data.tlcRows.length, openTlcs: data.counts.tlcOpen,
+        checkedChannels: inspection.checkedChannels, unclaimedShannons: counts.unclaimedShannons,
+      },
+      nodes: inspection.nodes.map(n => ({
+        ...n, findingCount: n.findings.length, findings: options.summary ? undefined : n.findings,
+      })),
+      onchain: coverage, nodeErrors: failed.map(n => ({ node: n.nodeName, error: n.error })), peerErrors,
+    })
   }
   const alert = options.failOn === 'risk' ? counts.paidAtRisk > 0 :
     options.failOn === 'danger' ? counts.danger > 0 :

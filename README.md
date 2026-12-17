@@ -31,6 +31,7 @@
   - 输入 Channel Outpoint（_tx_hash:index_ 形式或片段），对所有节点执行 `list_channels`（`include_closed: true`）并匹配 `channel_outpoint`（**支持部分匹配**）
   - 并发与进度条行为与 Payment Hash 扫描一致（默认并发 10）
 - TLC 监控视图（🛡 TLC 监控）：
+  - 从 Dashboard 或 TLC 监控页点 **一键巡检 TLC**。系统重新读取所有已配置节点，检查相关通道的 funding 和强关结算，按节点列出结果。点「定位支付」可以查看上下游通道和凭据。普通扫描和自动重扫只自动核对部分强关通道
   - 对所有节点并发（默认 10）调用 `node_info` 和 `list_channels`（`include_closed: true`），保留有 TLC、被转发记录引用或处于强制关闭阶段的通道（`ShuttingDown` + `WAITING_COMMITMENT_CONFIRMATION`，或 `Closed` + `UNCOOPERATIVE_*`）
   - 默认打开 **Payment Hash** 面板，也可访问 [本地 TLC 监控](http://127.0.0.1:4173/?view=tlcMonitor)。按完整哈希聚合，支持搜索支付哈希、通道 ID、节点名或对端公钥片段。每条转发从左到右显示「从上游收款 → 本节点 → 向下游付款」，同时列出两侧金额、链下进度、链上结果和剩余时间。到期间隔是上游到期时间减去下游到期时间
   - 两侧常显可复制的通道 ID、Fiber 状态、对端连接情况。就绪通道另列启用配置，强关通道标出发起方。对端连接按 `list_peers` 核对，查询失败时标为未知。即使对端在线、配置启用，`Closed` 通道也已经关闭。若一侧 TLC 消失，按同一节点、同一链上的 `forwarding_channel_id` 查找该通道，保留缺失提示。展开凭据可以核对状态标志、余额、出站和入站 TLC 锁定金额以及 funding outpoint
@@ -60,6 +61,8 @@
   - **点击两节点之间的连线**：右侧打开**通道详情**；边上若合并了多条通道（虚线），会逐条列出 `channel_outpoint`、容量、费率（含 graph 中的节点1/节点2 费率）、UDT type script 等，并支持复制 outpoint 与端点公钥
 - Commitment Lock（链上 commitment 追踪）：
   - 面向 CKB 链上 Fiber **LN commitment** 相关交易：可选择 testnet / mainnet / 自定义 RPC 与 commitment **code hash**，输入交易哈希后拉取并解析 lock / witness，并展示链上步骤追踪（实现见 `src/lib/ckb.ts`）
+  - 展开 **Decoded Witness Data**，按 Payment Hash 查看本笔交易的 HTLC 金额、到期时间和解锁方式。高亮行表示本笔交易解锁的 HTLC。“本笔未解锁”只描述这个步骤，后续交易可能已处理。点击哈希可复制链上记录的全部字节。
+  - 追踪、手动解析和 TLC 巡检共用解码规则。旧版锁只保存 20 字节哈希前缀，新版支持 32 字节完整哈希。手动解析请使用**被花费的输出**的锁参数和对应输入的 witness。追踪完成后自动填入第一笔花费 Commitment Lock 的数据，并标出来源交易和输入索引。
   - 输入 funding 或节点已知的 commitment 交易哈希时，可扫描监控节点的 `node_info` + `list_channels`（含关闭通道），关联 channel ID、funding outpoint、对端公钥与节点当前默认出资地址。Transaction Trace 完成后，还会用追踪交易的哈希、输入所花费的完整 outpoint 和已知 commitment 交易的花费关系再次匹配；也可单独点击「查找关联通道」
   - 若追踪交易输入/输出的锁脚本与节点当前默认出资锁脚本一致，会单列地址线索；地址相同不等于通道归属或收款权证明
   - 每个命中节点的通道记录默认展开，显示本次 `list_channels` 返回的全部字段（包括完整哈希、双方余额、每条 pending TLC 和版本新增字段），支持复制完整通道 JSON。点击「对照下方交易」的序号可直接跳到对应的 Transaction Trace 步骤
@@ -101,6 +104,7 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 │  │  └─ NetworkTopology.css
 │  ├─ lib/
 │  │  ├─ monitorScan.ts    # CLI 和网页共用的概览、扫描与并发控制
+│  │  ├─ tlcInspection.ts  # 一键巡检的覆盖检查和逐节点判定
 │  │  ├─ rpc.ts       # 前端调用 /api/rpc 的封装
 │  │  ├─ storage.ts   # 节点列表的本地存储
 │  │  ├─ format.ts    # 展示相关的格式化工具
@@ -117,6 +121,7 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 在仓库根目录安装依赖（`npm ci`）后运行 `./fiber-monitor --help`。也可用 `npm run -s cli --` 代替 `./fiber-monitor`。CLI 直连 RPC，无需启动网页，不读取浏览器节点列表。每次执行只扫描一次。
 
 ```bash
+./fiber-monitor check --config nodes.local --pretty
 ./fiber-monitor overview --node relay=http://127.0.0.1:8227
 ./fiber-monitor tlc --node relay=http://127.0.0.1:8227 --summary --fail-on risk
 ./fiber-monitor tlc --node relay=http://127.0.0.1:8227 --filter risk --pretty
@@ -136,6 +141,22 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
   { "name": "relay-b", "rpcUrl": "http://127.0.0.1:8228" }
 ]
 ```
+
+### 一键巡检
+
+配置好 `FIBER_RPC_URL` 和可选的 `FIBER_RPC_TOKEN` 后，运行 `./fiber-monitor check`。多节点用 `./fiber-monitor check --config nodes.local`。巡检只读，覆盖有 TLC 的通道、转发引用的通道和全部强关通道。主网及测试网默认通过公共 CKB RPC 核对链上记录。
+
+Agent 先读 `status` 判断本次数据是否完整，再读 `verdict` 和 `nodes[].findings`。如有风险和数据缺失并存，保留较高风险结论，同时返回 `partial` 和退出码 3。`--summary` 保留每个节点的结论和问题数量，省略问题明细。
+
+| `verdict` | 本次检查结论 |
+|---|---|
+| `danger` | 出站临期或过期、下游已领且上游已退回等危险项 |
+| `warning` | 需关注，可能涉及已付未核实、对端断连、到期顺序异常、出站 CKB 高于入站或强关告警 |
+| `incomplete` | 节点、对端、关键字段或链上结果不完整 |
+| `review` | 有待核实记录，如转发未匹配且没有出站退款凭据、仍有未匹配的链上 HTLC，或未结 TLC 通道已停用 |
+| `clear` | 本次可见的 TLC 与强关记录未触发以上条件。节点已清理的记录无法据此核实 |
+
+只有 `status=complete` 且 `verdict=clear` 时 `check` 返回 0。巡检固定使用 `--onchain all`，自定义告警筛选请使用 `tlc`。如需复查，复制 `nodes[].findings[].paymentHash` 后运行 `./fiber-monitor payment "$HASH" --config nodes.local`。
 
 ### 巡检与单笔核对
 
@@ -182,7 +203,7 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 | 1 | 所有节点均失败或工具运行失败 |
 | 2 | 参数或配置错误 |
 | 3 | 部分节点、对端连接列表或链上核对失败，优先于告警退出码 |
-| 4 | 达到 `--fail-on risk`（已付未收）、`danger`（危险支付组）或 `attention`（警告、危险支付组及独立强关告警） |
+| 4 | `check` 巡检完整但有待核实或告警项，或其他命令达到 `--fail-on` 指定的级别 |
 
 ## 本地开发
 
@@ -274,7 +295,7 @@ Node Control 等视图还会按需调用其他 Fiber JSON-RPC（如 `connect_pee
 
 Commitment Lock 会通过 `src/lib/ckb.ts` 调用 CKB 链 RPC（如 `get_transaction` 及追踪所需的辅助调用），具体方法以实现为准。
 
-TLC 监控视图对每个节点只调用只读的 `node_info`（取 `chain_hash` 判断网络）和 `list_channels`。强制关闭 channel 的链上检查同样经 `src/lib/ckb.ts` 调用 CKB RPC：`get_live_cell`、`get_transaction`、`get_header`，以及 indexer 的 `get_transactions`（按 lock script 查找花费交易），并发为 4。
+TLC 监控通过只读的 `node_info`、`list_channels` 和 `list_peers` 核对节点、通道和对端。链上检查经 `src/lib/ckb.ts` 调用 `get_live_cell`、`get_transaction`、`get_header` 和 indexer 的 `get_transactions`，并发为 4。
 
 代理会根据前端传入的配置构造请求：
 

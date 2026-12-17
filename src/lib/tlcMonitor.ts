@@ -755,6 +755,7 @@ export type TlcMonitorNodeResult = {
   channelCount: number
   pubkey?: string | null
   peerError?: string
+  incompleteChannels?: number
 }
 
 export type TlcMonitorScan = {

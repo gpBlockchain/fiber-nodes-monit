@@ -453,6 +453,7 @@
 }
 
 .ctTraceItem {
+  min-width: 0;
   border: 1px solid var(--line);
   border-radius: 14px;
   padding: 14px;
@@ -467,6 +468,90 @@
 .ctTraceItem:target {
   border-color: var(--accent);
   scroll-margin-top: 1rem;
+}
+
+.ctWitness {
+  container-type: inline-size;
+  font-size: 12px;
+}
+
+.ctWitnessInfo {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 4px 8px 8px;
+}
+
+.ctWitnessInfo span,
+.ctWitness summary {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.ctWitness summary {
+  cursor: pointer;
+  padding: 12px 8px 4px;
+}
+
+.ctHtlcs {
+  white-space: nowrap;
+}
+
+.ctHtlcs th,
+.ctHtlcs td {
+  vertical-align: middle;
+}
+
+.ctHtlcs .muted {
+  font-size: 11px;
+}
+
+.ctHtlcs .ctUnlocked {
+  background: rgba(124, 255, 214, 0.055);
+  box-shadow: inset 2px 0 var(--accent);
+}
+
+.ctHtlcs .ctUnlocked td:nth-child(3),
+.ctWitness summary:hover {
+  color: var(--accent);
+}
+
+@container (max-width: 640px) {
+  .ctHtlcs,
+  .ctHtlcs tbody {
+    display: block;
+    white-space: normal;
+  }
+  .ctHtlcs thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    overflow: hidden;
+  }
+  .ctHtlcs tr {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    padding: 8px 0;
+    border-top: 1px solid var(--line);
+  }
+  .ctHtlcs td {
+    padding: 3px 6px;
+    border: 0;
+    overflow-wrap: anywhere;
+  }
+  .ctHtlcs td[data-label] {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    column-gap: 6px;
+  }
+  .ctHtlcs td[data-label]::before {
+    content: attr(data-label);
+    grid-row: span 2;
+    color: var(--muted);
+    font-size: 11px;
+  }
 }
 
 .ctChannelRecords {
