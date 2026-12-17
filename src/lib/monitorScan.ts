@@ -153,12 +153,19 @@ async function scanNodeForTlcMonitor(
     const chainHash = typeof nodeInfo.chain_hash === 'string' ? nodeInfo.chain_hash : null
     const pubkey = typeof nodeInfo.pubkey === 'string' ? nodeInfo.pubkey : typeof nodeInfo.node_id === 'string' ? nodeInfo.node_id : null
     const rawChannels = channelsRes.channels
+    const incompleteChannels = rawChannels.filter(raw => {
+      const c = raw as JsonObj | null
+      return !c?.channel_id || !c.state || !Array.isArray(c.pending_tlcs)
+    }).length
     const channels = selectTlcChannels(rawChannels
       .map(raw => buildMonitoredChannel(owner, raw, chainHash, firstSeen, scannedAt))
       .filter((c): c is MonitoredChannel => c !== null), hash)
     const peerError = await readPeerConnections(node, rpc, channels)
     return {
-      result: { ...owner, ok: true, error: null, chainHash, pubkey, channelCount: rawChannels.length, peerError },
+      result: {
+        ...owner, ok: true, error: null, chainHash, pubkey, channelCount: rawChannels.length, peerError,
+        incompleteChannels: incompleteChannels || undefined,
+      },
       channels,
     }
   } catch (err) {

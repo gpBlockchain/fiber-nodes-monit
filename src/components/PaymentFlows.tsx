@@ -3,6 +3,7 @@ import { detectNetworkByChainHash, formatChannelAmount } from '../lib/ckb'
 import { copyToClipboard } from '../lib/clipboard'
 import { shorten } from '../lib/format'
 import { useT, type Translations } from '../lib/i18n'
+import type { InspectionFinding, TlcInspection } from '../lib/tlcInspection'
 import {
   checkKeyOf, formatDurationShort, isAttention, isForceClosePhase, isOnchainTlcPhase,
   matchesPaymentFilter, paymentFilters, settlementOutcome, type PaymentFilter,
@@ -318,7 +319,77 @@ function PaymentCard({ group, onCheck, onTrace }: FlowActions & { group: Payment
   )
 }
 
-export default function PaymentFlows({ payments, onCheck, onTrace }: FlowActions & { payments: PaymentGroup[] }) {
+type InspectionProps = {
+  result: TlcInspection
+  onSelect: (query: string) => void
+  onCloses: () => void
+}
+
+function InspectionSummary({ result, onSelect, onCloses }: InspectionProps) {
+  const t = useT()
+  const labels = t.inspection
+  const reasons = { ...t.tlcReasonLabels, ...t.fcResultLabels, ...t.flow.verdict, ...labels.reasons }
+  const reasonText = (item: InspectionFinding) => {
+    if (item.reason !== 'unmatched') return reasons[item.reason]
+    const side = item.direction === 'inbound' ? labels.missingDown : labels.missingUp
+    return item.forwardingTlcId ? side + ' #' + tlcNumber(item.forwardingTlcId) : side
+  }
+  const [showAll, setShowAll] = useState(false)
+  const nodes = showAll ? result.nodes : result.nodes.slice(0, 5)
+  return (
+    <section className="inspectionPanel" data-verdict={result.verdict}>
+      <header role="status">
+        <strong>{labels.title} · {labels.verdict[result.verdict]}</strong>
+        {!result.complete && result.verdict !== 'incomplete' && <b>{labels.verdict.incomplete}</b>}
+        <span>{t.tlcStatNodes} {result.nodes.length}</span>
+        <span>{labels.channels(result.checkedChannels, result.channels)}</span>
+      </header>
+      {nodes.map((node, index) => (
+        <div className="inspectionNode" key={node.node + index} data-verdict={node.verdict}>
+          <div className="inspectionLine">
+            <b>{node.node}</b>
+            <strong>{labels.verdict[node.verdict]}</strong>
+            <span>{labels.tlcs(node.openTlcs, node.tlcs)}</span>
+            {!!node.findings.length && <span>{labels.issues(node.findings.length)}</span>}
+          </div>
+          {node.findings.length > 0 && <div className="inspectionFindings">
+            {node.findings.map((item, i) => (
+              <div className="inspectionLine" key={i} data-verdict={item.level}>
+                <strong>{labels.verdict[item.level]}</strong>
+                <span>{reasonText(item)}</span>
+                {item.paymentHash && (
+                  <button className="btn btnGhost" title={item.paymentHash} onClick={() => onSelect(item.paymentHash!)}>
+                    {labels.locate} · {shorten(item.paymentHash, 12, 6)} ↘
+                  </button>
+                )}
+                {item.channelId && <span>{t.flow.channel} <FlowHash value={item.channelId} /></span>}
+                {item.tlcId && <span>TLC #{tlcNumber(item.tlcId)}</span>}
+                {item.forceClose ? <button className="btn btnGhost" onClick={onCloses}>{t.flow.closes} ↗</button>
+                  : !item.paymentHash && item.channelId && <button className="btn btnGhost"
+                    onClick={() => onSelect(item.channelId!)}>{t.flow.payments} ↘</button>}
+              </div>
+            ))}
+          </div>}
+        </div>
+      ))}
+      {result.nodes.length > 5 && <button className="btn btnGhost" onClick={() => setShowAll(!showAll)}>
+        {showAll ? labels.fewer : labels.more}
+      </button>}
+      <div className="inspectionFoot">
+        <span>{labels.hint}</span>
+        <button className="btn btnGhost" onClick={onCloses}>{t.flow.closes} ↗</button>
+      </div>
+    </section>
+  )
+}
+
+type PaymentFlowsProps = FlowActions & {
+  payments: PaymentGroup[]
+  inspection: TlcInspection | null
+  onCloses: () => void
+}
+
+export default function PaymentFlows({ payments, onCheck, onTrace, inspection, onCloses }: PaymentFlowsProps) {
   const t = useT()
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<PaymentFilter>('all')
@@ -334,6 +405,11 @@ export default function PaymentFlows({ payments, onCheck, onTrace }: FlowActions
   const labels = { ...t.tlcFilterLabels, risk: t.flow.risk, forwarding: t.flow.forwarding }
   return (
     <div className="flowBoard">
+      {inspection && <InspectionSummary result={inspection} onCloses={onCloses} onSelect={value => {
+        setQuery(value)
+        setFilter('all')
+        setLimit(pageSize)
+      }} />}
       <div className="flowToolbar">
         <div className="flowFilters">
           {paymentFilters.map(f => (

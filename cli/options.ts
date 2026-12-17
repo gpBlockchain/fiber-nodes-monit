@@ -3,9 +3,11 @@ import { parseArgs } from 'node:util'
 import { DEFAULT_SAFETY_WINDOW_MINUTES, paymentFilters } from '../src/lib/tlcMonitor'
 import type { MonitoredNode } from '../src/lib/storage'
 
-export const usage = `fiber-monitor [tlc | payment HASH | force-close | overview] [options]
+export const usage = `fiber-monitor [check | tlc | payment HASH | force-close | overview] [options]
 
 Read-only Fiber monitoring. Run from the repository after npm ci.
+  check               Full TLC safety check. Per-node verdicts and findings.
+                      Checks all relevant channels, exits 0 only when clear.
   tlc                 All Payment Hash groups, highest risk first (default)
   payment HASH        Check both channels and TLCs for an exact 32-byte hash.
   force-close         Force-closed channels, including channels without TLCs
@@ -27,15 +29,16 @@ Scan options:
   --ckb-rpc URL       Override CKB RPC for one chain. Required for custom chains.
   --window-minutes N  Safety window (default ${DEFAULT_SAFETY_WINDOW_MINUTES})
   --timeout-ms N      Per RPC timeout (default 10000)
-  --summary           Omit payment and force-close details
+  --summary           Omit payment, force-close and individual finding details
   --fail-on LEVEL     risk, danger or attention (before --filter)
   --json              Compact JSON (default)
   --pretty            Indent JSON
   -h, --help          Show this help
 
 Exit codes: 0 completed, 1 failed, 2 invalid arguments/config, 3 partial data,
-            4 --fail-on matched. Missing data takes precedence over alerts.
+            4 check needs review or --fail-on matched. Missing data takes precedence.
 Examples:
+  ./fiber-monitor check --config nodes.local --pretty
   ./fiber-monitor tlc --node relay=http://127.0.0.1:8227 --filter risk
   ./fiber-monitor payment "$HASH" --config nodes.local --pretty
   ./fiber-monitor overview --config -
@@ -146,8 +149,8 @@ export function parseOptions(argv: string[]) {
   const { values, positionals } = parse(argv)
   if (values.help) return null
   const command = positionals[0] ?? 'tlc'
-  if (command !== 'tlc' && command !== 'overview' && command !== 'payment' && command !== 'force-close') {
-    throw new UsageError('Unknown command. Choose tlc, payment, force-close or overview')
+  if (command !== 'check' && command !== 'tlc' && command !== 'overview' && command !== 'payment' && command !== 'force-close') {
+    throw new UsageError('Unknown command. Choose check, tlc, payment, force-close or overview')
   }
   if (positionals.length > (command === 'payment' ? 2 : 1)) throw new UsageError('Unexpected positional argument. See --help.')
   if (command === 'payment' && (!positionals[1] || values.hash !== undefined)) throw new UsageError('Expected payment HASH')
@@ -158,7 +161,10 @@ export function parseOptions(argv: string[]) {
   const hash = (positionals[1] ?? values.hash)?.toLowerCase()
   if (hash !== undefined && !/^0x[0-9a-f]{64}$/.test(hash)) throw new UsageError('Expected a 0x-prefixed 32-byte payment hash')
   const filter = choice(values.filter ?? 'all', paymentFilters, 'filter')
-  const onchain = choice(values.onchain ?? 'auto', ['auto', 'off', 'all'], 'onchain')
+  const onchain = choice(values.onchain ?? (command === 'check' ? 'all' : 'auto'), ['auto', 'off', 'all'], 'onchain')
+  if (command === 'check' && (onchain !== 'all' || values['fail-on'] !== undefined)) {
+    throw new UsageError('check requires full on-chain coverage and fixed exit codes. Use tlc for custom options.')
+  }
   const ckbRpc = values['ckb-rpc'] === undefined ? undefined : endpoint(values['ckb-rpc'], 'CKB RPC')
   if (ckbRpc && onchain === 'off') throw new UsageError('--ckb-rpc conflicts with --onchain off')
   const failOn = values['fail-on'] === undefined ? undefined : choice(values['fail-on'], ['risk', 'danger', 'attention'], 'fail-on')

@@ -5,6 +5,7 @@ import { hexToNumberMaybe, formatJson, isHttpUrl, safeUrlLabel, shorten } from '
 import { loadNodes, saveNodes, type MonitoredNode } from './lib/storage'
 import { callFiberRpc } from './lib/rpc'
 import { fetchNodeSummary, runWithConcurrency, scanTlcNodes, type NodeSummary } from './lib/monitorScan'
+import { inspectTlcSafety, type TlcInspection } from './lib/tlcInspection'
 import { addressPresenceInTrace, buildTraceEvidence, matchChannelToTrace, type AddressPresence } from './lib/traceAssociation'
 import { loadLang, saveLang, translations, I18nContext, useT, type Lang, type Translations } from './lib/i18n'
 import PaymentFlows from './components/PaymentFlows'
@@ -13,11 +14,7 @@ import RelatedChannelRecords, { type RelatedChannel } from './components/Related
 import {
   resolveNetworkConfig,
   getLnTxTrace,
-  fetchAndParseTx,
-  parseLockArgs,
-  parseLockArgsV2,
-  parseWitness,
-  parseWitnessV2,
+  parseCommitmentInput,
   SHANNON_PER_CKB,
   detectNetworkByChainHash,
   getCkbRpcUrlForChainHash,
@@ -272,6 +269,11 @@ async function fetchNodeDetails(node: MonitoredNode, opts?: { onlyPending?: bool
 const BASE_DOCUMENT_TITLE = document.title
 
 type TlcCheckMode = 'auto' | 'refresh' | 'force'
+type TlcScanState = {
+  status: 'idle' | 'scanning' | 'done' | 'error'
+  inspection?: boolean
+  error?: string
+}
 
 function App() {
   const [lang, setLang] = useState<Lang>(() => loadLang())
@@ -1240,10 +1242,7 @@ function App() {
 
   const [tlcSettings, setTlcSettings] = useState<TlcMonitorSettings>(() => loadTlcMonitorSettings())
   const [tlcScan, setTlcScan] = useState<TlcMonitorScan | null>(null)
-  const [tlcScanState, setTlcScanState] = useState<{
-    status: 'idle' | 'scanning' | 'done' | 'error'
-    error?: string
-  }>({ status: 'idle' })
+  const [tlcScanState, setTlcScanState] = useState<TlcScanState>({ status: 'idle' })
   const [tlcScanProgress, setTlcScanProgress] = useState<{ completed: number; total: number }>({
     completed: 0,
     total: 0,
@@ -1281,7 +1280,7 @@ function App() {
           && existing.report.commitmentTxHash !== channel.knownCommitmentTxHash
         if (mode === 'auto' && existing && !needsCommitment && startedAt - existing.checkedAt < ONCHAIN_RECHECK_MS) continue
         tlcInFlightRef.current.add(key)
-        jobs.push({ key, channel, previous: existing?.report ?? null })
+        jobs.push({ key, channel, previous: mode === 'force' ? null : existing?.report ?? null })
       }
       if (!jobs.length) return
       setTlcChecks((prev) => {
@@ -1329,10 +1328,10 @@ function App() {
     [tlcCustomCkbRpcUrl, t],
   )
 
-  const runTlcScan = useCallback(async () => {
-    if (!nodes.length || tlcScanRunningRef.current) return
+  const runTlcScan = useCallback(async (inspection = false) => {
+    if (!nodes.length || tlcScanRunningRef.current || (inspection && tlcInFlightRef.current.size)) return
     tlcScanRunningRef.current = true
-    setTlcScanState({ status: 'scanning' })
+    setTlcScanState({ status: 'scanning', inspection })
     setTlcScanProgress({ completed: 0, total: nodes.length })
     try {
       const scan = await scanTlcNodes(nodes, tlcFirstSeenRef.current, () => {
@@ -1343,11 +1342,9 @@ function App() {
       })
       setTlcScan(scan)
       setTlcNow(Date.now())
-      setTlcScanState({ status: 'done' })
-      void runTlcOnchainChecks(
-        autoOnchainChannels(scan.channels),
-        'auto',
-      )
+      if (inspection) await runTlcOnchainChecks(scan.channels, 'force')
+      else await runTlcOnchainChecks(autoOnchainChannels(scan.channels), 'auto')
+      setTlcScanState({ status: 'done', inspection })
     } catch (err) {
       setTlcScanState({
         status: 'error',
@@ -1388,11 +1385,30 @@ function App() {
     () => Object.values(tlcChecks).filter((c) => c.status === 'checking').length,
     [tlcChecks],
   )
+  const tlcInspection = useMemo(() => {
+    if (!tlcScanState.inspection || tlcScanState.status !== 'done' || !tlcScan || !tlcData || tlcCheckingCount) return null
+    if (nodes.length !== tlcScan.nodes.length || nodes.some((n, i) => n.id !== tlcScan.nodes[i].nodeId)) return null
+    return inspectTlcSafety(tlcScan, tlcChecks, tlcData)
+  }, [tlcScanState, tlcScan, tlcData, tlcCheckingCount, nodes, tlcChecks])
   const tlcDangerCount = tlcData?.counts.danger ?? 0
 
   useEffect(() => {
     document.title = tlcDangerCount > 0 ? `(${tlcDangerCount}) ⚠ ${BASE_DOCUMENT_TITLE}` : BASE_DOCUMENT_TITLE
   }, [tlcDangerCount])
+
+  const resetCtParsed = () => {
+    setCtParsedLockArgs(null)
+    setCtParsedWitness(null)
+    setCtParseError('')
+  }
+
+  const resetCtTrace = () => {
+    setCtTraceItems([])
+    setCtExpandedWitness(new Set())
+    setCtManualLockArgs('')
+    setCtManualWitness('')
+    resetCtParsed()
+  }
 
   const openCommitmentTrace = (channel: MonitoredChannel) => {
     if (!channel.outpoint) return
@@ -1400,7 +1416,7 @@ function App() {
     setCtNetwork(network)
     if (network === 'custom') setCtCustomRpcUrl(tlcCustomCkbRpcUrl)
     setCtTxHash(channel.outpoint.txHash)
-    setCtTraceItems([])
+    resetCtTrace()
     setCtTraceStepCount(0)
     setCtTraceError('')
     setCtTraceState('idle')
@@ -1650,9 +1666,13 @@ function App() {
         {viewMode === 'dashboard' ? (
           <div className="layout">
           <section className="card">
-            <div className="cardHeader">
+            <div className="cardHeader" style={{ flexWrap: 'wrap' }}>
               <div className="cardTitle">Overview</div>
               <div className="muted">{overviewRows.length} nodes</div>
+              <button className="btn" disabled={!nodes.length || tlcScanState.status === 'scanning' || !!tlcCheckingCount}
+                onClick={() => { setViewMode('tlcMonitor'); void runTlcScan(true) }}>
+                {t.inspection.run}
+              </button>
               <button
                 className="btn btnGhost"
                 onClick={() => setIsOverviewCollapsed((v) => !v)}
@@ -3067,7 +3087,7 @@ function App() {
               ctTraceRequestRef.current += 1
               ctRelatedRequestRef.current += 1
               setCtNetwork(network)
-              setCtTraceItems([])
+              resetCtTrace()
               setCtTraceState('idle')
               setCtRelatedChannels([])
               setCtTraceAddressMatches([])
@@ -3083,7 +3103,7 @@ function App() {
               ctTraceRequestRef.current += 1
               ctRelatedRequestRef.current += 1
               setCtTxHash(value)
-              setCtTraceItems([])
+              resetCtTrace()
               setCtTraceState('idle')
               setCtRelatedChannels([])
               setCtTraceAddressMatches([])
@@ -3101,11 +3121,20 @@ function App() {
             traceItems={ctTraceItems}
             traceStepCount={ctTraceStepCount}
             manualVersion={ctManualVersion}
-            onManualVersionChange={setCtManualVersion}
+            onManualVersionChange={(value) => {
+              setCtManualVersion(value)
+              resetCtParsed()
+            }}
             manualLockArgs={ctManualLockArgs}
-            onManualLockArgsChange={setCtManualLockArgs}
+            onManualLockArgsChange={(value) => {
+              setCtManualLockArgs(value)
+              resetCtParsed()
+            }}
             manualWitness={ctManualWitness}
-            onManualWitnessChange={setCtManualWitness}
+            onManualWitnessChange={(value) => {
+              setCtManualWitness(value)
+              resetCtParsed()
+            }}
             parsedLockArgs={ctParsedLockArgs}
             parsedWitness={ctParsedWitness}
             parseError={ctParseError}
@@ -3126,24 +3155,23 @@ function App() {
               const traceRequest = ++ctTraceRequestRef.current
               setCtTraceState('pending')
               setCtTraceError('')
-              setCtTraceItems([])
+              resetCtTrace()
               setCtTraceStepCount(0)
               try {
-                const { lockArgs, witness, version } = await fetchAndParseTx(cfg.rpcUrl, hash)
-                if (traceRequest !== ctTraceRequestRef.current) return
-                setCtManualLockArgs(lockArgs)
-                setCtManualWitness(witness)
-                setCtManualVersion(version === '1' ? '1' : '2')
-                try {
-                  const pla = version === '1' ? parseLockArgs(lockArgs) : parseLockArgsV2(lockArgs)
-                  const pw = version === '1' ? parseWitness(witness) : parseWitnessV2(witness)
-                  setCtParsedLockArgs(pla)
-                  setCtParsedWitness(pw)
-                  setCtParseError('')
-                } catch { /* manual parse can still work */ }
-                const trace = await getLnTxTrace(cfg.rpcUrl, cfg.commitmentCodeHash, hash, (n) => setCtTraceStepCount(n))
+                const trace = await getLnTxTrace(cfg.rpcUrl, cfg.commitmentCodeHash, hash, (n) => {
+                  if (traceRequest === ctTraceRequestRef.current) setCtTraceStepCount(n)
+                })
                 if (traceRequest !== ctTraceRequestRef.current) return
                 setCtTraceItems(trace)
+                const first = trace.find(({ msg }) => msg.commitment_input)?.msg
+                if (first?.commitment_input) {
+                  setCtManualLockArgs(first.commitment_input.lockArgs)
+                  setCtManualWitness(first.commitment_input.witness)
+                  setCtManualVersion(first.commitment_input.version)
+                  setCtParsedLockArgs(first.parsed_lock_args)
+                  if (first.parsed_witness?.error) setCtParseError(first.parsed_witness.error)
+                  else setCtParsedWitness(first.parsed_witness)
+                }
                 setCtTraceState('done')
                 void findRelatedChannels(hash, ctNetwork, trace)
               } catch (e) {
@@ -3154,9 +3182,7 @@ function App() {
               }
             }}
             onManualParse={() => {
-              setCtParseError('')
-              setCtParsedLockArgs(null)
-              setCtParsedWitness(null)
+              resetCtParsed()
               const la = ctManualLockArgs.trim()
               const w = ctManualWitness.trim()
               if (!la || !w) {
@@ -3164,10 +3190,9 @@ function App() {
                 return
               }
               try {
-                const pla = ctManualVersion === '1' ? parseLockArgs(la) : parseLockArgsV2(la)
-                const pw = ctManualVersion === '1' ? parseWitness(w) : parseWitnessV2(w)
-                setCtParsedLockArgs(pla)
-                setCtParsedWitness(pw)
+                const parsed = parseCommitmentInput({ version: ctManualVersion, lockArgs: la, witness: w })
+                setCtParsedLockArgs(parsed.lockArgs)
+                setCtParsedWitness(parsed.witness)
               } catch (e) {
                 setCtParseError(e instanceof Error ? e.message : String(e))
               }
@@ -3586,6 +3611,7 @@ function App() {
             nodesCount={nodes.length}
             scan={tlcScan}
             data={tlcData}
+            inspection={tlcInspection}
             now={tlcNow}
             scanState={tlcScanState}
             scanProgress={tlcScanProgress}
@@ -3593,9 +3619,15 @@ function App() {
             settings={tlcSettings}
             onSettingsChange={updateTlcSettings}
             customCkbRpcUrl={tlcCustomCkbRpcUrl}
-            onCustomCkbRpcUrlChange={setTlcCustomCkbRpcUrl}
+            onCustomCkbRpcUrlChange={value => {
+              setTlcCustomCkbRpcUrl(value)
+              setTlcScanState(prev => ({ ...prev, inspection: false }))
+            }}
             onScan={() => void runTlcScan()}
-            onCheck={(channels, mode) => void runTlcOnchainChecks(channels, mode)}
+            onInspect={() => void runTlcScan(true)}
+            onCheck={(channels, mode) => {
+              if (!tlcScanRunningRef.current) void runTlcOnchainChecks(channels, mode)
+            }}
             onTrace={openCommitmentTrace}
           />
         ) : null}
@@ -4041,6 +4073,11 @@ function CommitmentTraceView({
   onManualParse: () => void
 }) {
   const t = useT()
+  const sourceIndex = traceItems.findIndex(({ msg }) => {
+    const input = msg.commitment_input
+    return input && input.version === manualVersion && input.lockArgs === manualLockArgs && input.witness === manualWitness
+  })
+  const source = traceItems[sourceIndex]?.msg
   return (
     <div className="layout">
       <section className="card">
@@ -4201,12 +4238,14 @@ function CommitmentTraceView({
       <section className="card">
         <div className="cardHeader">
           <div className="cardTitle">Manual Parsing</div>
-          <div className="muted">{t.manualParseSubtitle}</div>
+          <div className="muted">
+            {source?.commitment_input ? t.ctWitnessSource(sourceIndex + 1, source.commitment_input.index) : t.manualParseSubtitle}
+          </div>
         </div>
         <div className="cardBody">
           <div style={{ display: 'grid', gap: 12 }}>
             <div className="field">
-              <div className="label">Version</div>
+              <div className="label">{t.ctWitnessFormat}</div>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button
                   className={manualVersion === '1' ? 'btn' : 'btn btnGhost'}
@@ -4272,19 +4311,19 @@ function CommitmentTraceView({
           </div>
           <div className="cardBody" style={{ display: 'grid', gap: 16 }}>
             {parsedLockArgs ? (
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: 12, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'rgba(244,247,255,0.78)', marginBottom: 10, paddingBottom: 6, borderBottom: '2px solid var(--accent2)' }}>
                   Lock Script Arguments
                 </div>
-                <ParsedDataTable data={parsedLockArgs} />
+                <div style={{ overflowX: 'auto' }}><ParsedDataTable data={parsedLockArgs} /></div>
               </div>
             ) : null}
             {parsedWitness ? (
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: 12, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'rgba(244,247,255,0.78)', marginBottom: 10, paddingBottom: 6, borderBottom: '2px solid var(--accent2)' }}>
                   Witness Data
                 </div>
-                <ParsedDataTable data={parsedWitness} />
+                <DecodedWitnessData witness={parsedWitness} source={source} />
               </div>
             ) : null}
           </div>
@@ -4412,13 +4451,14 @@ function TraceItemCard({
             className="btn btnGhost"
             style={{ fontSize: 11, padding: '5px 10px', width: '100%', justifyContent: 'space-between' }}
             onClick={onToggleWitness}
+            aria-expanded={isWitnessExpanded}
           >
             <span>Decoded Witness Data</span>
             <span style={{ transform: isWitnessExpanded ? 'rotate(180deg)' : 'rotate(0deg)', transition: 'transform 200ms' }}>▼</span>
           </button>
           {isWitnessExpanded ? (
             <div style={{ marginTop: 8, padding: 10, border: '1px solid var(--line)', borderRadius: 12, background: 'rgba(6,8,14,0.4)' }}>
-              <ParsedDataTable data={msg.parsed_witness} />
+              <DecodedWitnessData witness={msg.parsed_witness} source={msg} />
             </div>
           ) : null}
         </div>
@@ -4443,14 +4483,81 @@ function CellLockAddress({
   )
 }
 
+function DecodedWitnessData({ witness, source }: { witness: ParsedWitness; source?: TraceItem['msg'] }) {
+  const t = useT()
+  if (witness.error) return <div className="pillBad" role="alert">{t.fcStepUnparsed} · {witness.error}</div>
+  if (!witness.settlement?.htlcs.length) {
+    return <div style={{ overflowX: 'auto' }}><ParsedDataTable data={witness} /></div>
+  }
+  const { htlcs, ...settlement } = witness.settlement
+  const cell = source?.commitment_input ? source.input_cells[source.commitment_input.index] : undefined
+  const isUdt = cell ? cell.udt_args != null : undefined
+  const fullHash = htlcs[0].payment_hash.length === 66
+  const unlocks = new Map(settlement.unlocks.map((unlock) => [unlock.unlock_type, unlock]))
+  return (
+    <div className="ctWitness">
+      <div className="ctWitnessInfo">
+        <strong>{htlcs.length} HTLC</strong>
+        <span>{fullHash ? t.ctFullPaymentHash : t.ctPaymentHashPrefix}</span>
+      </div>
+      <div style={{ overflowX: 'auto' }}>
+        <table className="table ctHtlcs">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>{t.tlcColPaymentHash}</th>
+              <th>{t.ctUnlock}</th>
+              <th>{isUdt == null ? t.ctRawAmount : t.tlcColAmount}</th>
+              <th>{t.tlcColExpiry}</th>
+              <th>{t.ctHtlcType}</th>
+              <th>{t.ctHtlcPubkeys}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {htlcs.map((htlc, i) => {
+              const unlock = unlocks.get(i)
+              const kind = unlock?.with_preimage === 1 ? 'htlcPreimage' : 'htlcTimeout'
+              return (
+                <tr key={i} className={unlock ? 'ctUnlocked' : undefined}>
+                  <td>#{i}</td>
+                  <td><CopyHash value={htlc.payment_hash} left={12} right={10} /></td>
+                  <td data-label={t.ctUnlock}>{unlock ? t.fcUnlockLabels[kind] : <span className="muted">{t.ctNoUnlock}</span>}</td>
+                  <td data-label={isUdt == null ? t.ctRawAmount : t.tlcColAmount}>
+                    {isUdt == null ? htlc.payment_amount : formatChannelAmount(htlc.payment_amount, isUdt)}
+                    {isUdt === false ? <div className="muted">{htlc.payment_amount} shannons</div> : null}
+                  </td>
+                  <td data-label={t.tlcColExpiry}>
+                    {htlc.htlc_expiry}
+                    <div className="muted">{htlc.htlc_expiry_timestamp}</div>
+                  </td>
+                  <td data-label={t.ctHtlcType}>{htlc.htlc_type}</td>
+                  <td data-label={t.ctHtlcPubkeys}>
+                    <div><CopyHash value={htlc.remote_htlc_pubkey_hash} /></div>
+                    <div><CopyHash value={htlc.local_htlc_pubkey_hash} /></div>
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+      <details>
+        <summary>{t.ctWitnessDetails}</summary>
+        <div style={{ overflowX: 'auto' }}><ParsedDataTable data={{ ...witness, settlement }} /></div>
+      </details>
+    </div>
+  )
+}
+
 function ParsedDataTable({ data }: { data: Record<string, unknown> }) {
+  const t = useT()
   return (
     <table className="table" style={{ fontSize: 11 }}>
       <tbody>
         {Object.entries(data).map(([key, value]) => (
           <tr key={key}>
             <td style={{ fontWeight: 600, whiteSpace: 'nowrap', width: '1%', color: 'rgba(244,247,255,0.72)' }}>
-              {key.replace(/_/g, ' ').replace(/\b\w/g, (l) => l.toUpperCase())}
+              {key === 'version' ? t.ctCommitmentNumber : key.replace(/_/g, ' ').replace(/\b\w/g, (l) => l.toUpperCase())}
             </td>
             <td>
               <ParsedDataValue value={value} />
@@ -4892,6 +4999,7 @@ function TlcMonitorView({
   nodesCount,
   scan,
   data,
+  inspection,
   now,
   scanState,
   scanProgress,
@@ -4901,14 +5009,16 @@ function TlcMonitorView({
   customCkbRpcUrl,
   onCustomCkbRpcUrlChange,
   onScan,
+  onInspect,
   onCheck,
   onTrace,
 }: {
   nodesCount: number
   scan: TlcMonitorScan | null
   data: TlcMonitorData | null
+  inspection: TlcInspection | null
   now: number
-  scanState: { status: 'idle' | 'scanning' | 'done' | 'error'; error?: string }
+  scanState: TlcScanState
   scanProgress: { completed: number; total: number }
   checkingCount: number
   settings: TlcMonitorSettings
@@ -4916,6 +5026,7 @@ function TlcMonitorView({
   customCkbRpcUrl: string
   onCustomCkbRpcUrlChange: (value: string) => void
   onScan: () => void
+  onInspect: () => void
   onCheck: (channels: MonitoredChannel[], mode: TlcCheckMode) => void
   onTrace: (channel: MonitoredChannel) => void
 }) {
@@ -4954,6 +5065,8 @@ function TlcMonitorView({
     all: counts?.forceCloseTotal ?? 0,
   }
   const scanPercent = scanProgress.total ? Math.round((scanProgress.completed / scanProgress.total) * 100) : 0
+  const scanning = scanState.status === 'scanning'
+  const inspecting = scanning && scanState.inspection
 
   const toggleExpanded = (key: string) => {
     setExpanded((prev) => {
@@ -5013,6 +5126,7 @@ function TlcMonitorView({
                 <input
                   className="input"
                   value={customCkbRpcUrl}
+                  disabled={scanning || !!checkingCount}
                   onChange={(e) => onCustomCkbRpcUrlChange(e.target.value)}
                   placeholder={t.ckbRpcUrlPlaceholder}
                   style={{ padding: '6px 10px', fontSize: 12 }}
@@ -5023,20 +5137,25 @@ function TlcMonitorView({
             <button
               className="btn btnGhost"
               onClick={() => onCheck(checkableChannels, 'refresh')}
-              disabled={!checkableChannels.length}
+              disabled={!checkableChannels.length || scanning || !!checkingCount}
             >
               {t.tlcCheckOnchainAll}
             </button>
-            <button className="btn" onClick={onScan} disabled={!nodesCount || scanState.status === 'scanning'}>
+            <button className="btn btnGhost" onClick={onScan} disabled={!nodesCount || scanning || !!checkingCount}>
               {t.tlcScanAll}
+            </button>
+            <button className="btn" disabled={!nodesCount || scanning || !!checkingCount} title={t.inspection.hint}
+              onClick={() => { setPanel('payments'); onInspect() }}>
+              {inspecting ? t.inspection.running : t.inspection.run}
             </button>
           </div>
           <details className="flowRules">
             <summary>{t.flow.settings}</summary>
+            <div>{t.inspection.hint}</div>
             <div>{t.tlcMonitorHint} {t.flow.explanation}</div>
             <div>{t.tlcThresholdNote(settings.safetyWindowMinutes, WARNING_LEAD_MS / 60_000, CLAIM_GRACE_MS / 60_000)}</div>
           </details>
-          {scanState.status === 'scanning' ? (
+          {scanning && !checkingCount ? (
             <div>
               <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
                 {t.scanProgress}{scanProgress.completed}/{scanProgress.total} ({scanPercent}%)
@@ -5103,7 +5222,8 @@ function TlcMonitorView({
       </div>
       <div hidden={panel !== 'payments'}>
         {data ? (
-          <PaymentFlows payments={data.payments} onCheck={onCheck} onTrace={onTrace} />
+          <PaymentFlows payments={data.payments} onCheck={onCheck} onTrace={onTrace} inspection={inspection}
+            onCloses={() => { setFcFilter('all'); setPanel('closes') }} />
         ) : (
           <div className="flowEmpty">
             {!nodesCount ? t.noNodesHint : scanState.status === 'scanning'

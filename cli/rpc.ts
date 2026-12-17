@@ -1,5 +1,6 @@
 import { detectNetworkByChainHash, resolveNetworkConfig, traceCommitmentSettlement } from '../src/lib/ckb'
 import { runWithConcurrency } from '../src/lib/monitorScan'
+import { traceIssue } from '../src/lib/tlcInspection'
 import type { MonitoredNode } from '../src/lib/storage'
 import {
   autoOnchainChannels, checkKeyOf, isForceClosePhase, type MonitoredChannel, type OnchainCheck,
@@ -78,12 +79,10 @@ export async function checkChannels(channels: MonitoredChannel[], options: Optio
       const knownTx = isForceClosePhase(channel.phase) ? channel.knownCommitmentTxHash : null
       const report = await traceCommitmentSettlement(rpc, cfg.commitmentCodeHash, channel.outpoint, knownTx)
       checks[key] = { status: 'done', report, error: null, checkedAt: Date.now() }
-      if (report.status === 'fundingUnknown' || report.status === 'untraceable') return issue(channel, report.status)
-      if (report.truncated || report.steps.some(step => !step.parsed)) return issue(channel, 'incomplete settlement trace')
-      if (report.status === 'settling' && (report.commitmentTimestamp == null || !Number.isFinite(report.commitmentTimestamp))) {
-        return issue(channel, 'missing commitment timestamp')
-      }
-      return null
+      const problem = traceIssue(report)
+      if (problem === 'incompleteTrace') return issue(channel, 'incomplete settlement trace')
+      if (problem === 'missingTimestamp') return issue(channel, 'missing commitment timestamp')
+      return problem ? issue(channel, problem) : null
     } catch (err) {
       const error = err instanceof RpcError ? err.message : 'invalid settlement data'
       checks[key] = { status: 'error', report: null, error, checkedAt: Date.now() }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { CommitmentSettlementReport } from '../src/lib/ckb'
+import { inspectTlcSafety } from '../src/lib/tlcInspection'
 import {
   CLAIM_GRACE_MS, WARNING_LEAD_MS, assessForceClose, assessTlc, autoOnchainChannels, buildMonitoredChannel,
   buildTlcMonitorData, checkKeyOf, selectTlcChannels, type OnchainCheck,
@@ -43,6 +44,48 @@ function reportAfterClaim(slot: '0xFF' | '0xFE'): CommitmentSettlementReport {
 function check(report: CommitmentSettlementReport): OnchainCheck {
   return { status: 'done', report, error: null, checkedAt: now }
 }
+
+test('inspection catches untracked HTLCs and incomplete or stale traces without any pending Fiber TLC', () => {
+  const channel = nodeChannel(closed('UNCOOPERATIVE_LOCAL'))
+  const scan = {
+    scannedAt: now, channels: [channel],
+    nodes: [{nodeId: channel.nodeId, nodeName: channel.nodeName, ok: true, chainHash: 'chain', channelCount: 1, error: null}],
+  }
+  const inspect = (value: OnchainCheck) => {
+    const checks = {[checkKeyOf(channel)!]: value}
+    return inspectTlcSafety(scan, checks, buildTlcMonitorData(scan, checks, now, windowMs))
+  }
+  const report = reportAfterClaim('0xFE')
+  report.commitmentTimestamp = now
+  report.remaining!.htlcs = [{index: 0, offered: true, paymentHash: fundingHash, amount: '1234', expiryMs: now + 1000}]
+  const review = inspect(check(report))
+  assert.equal(review.verdict, 'review')
+  assert.equal(review.nodes[0].findings[0].reason, 'unmatchedHtlc')
+  assert.equal(review.nodes[0].findings[0].forceClose, true)
+  for (const value of [
+    check({...report, delayMs: null}), check({...report, commitmentTimestamp: null}),
+    check({...report, truncated: true}), {...check(report), checkedAt: now - 1},
+  ]) {
+    const partial = inspect(value)
+    assert.equal(partial.complete, false)
+    assert.equal(partial.verdict, 'incomplete')
+    assert.equal(partial.checkedChannels, 0)
+  }
+})
+
+test('inspection treats a confirmed outbound refund as evidence when the upstream TLC disappeared', () => {
+  const {inbound, outbound, report, read} = forwardingPair()
+  inbound.tlcs = []
+  const nodes = [{nodeId: inbound.nodeId, nodeName: inbound.nodeName, ok: true, chainHash: 'chain', channelCount: 2, error: null}]
+  const scan = {scannedAt: now, channels: [inbound, outbound], nodes}
+  const checks = {
+    [checkKeyOf(inbound)!]: check({...report, status: 'fundingLive', steps: []}),
+    [checkKeyOf(outbound)!]: check(report),
+  }
+  const result = inspectTlcSafety(scan, checks, read(check(report)))
+  assert.equal(result.verdict, 'clear')
+  assert.equal(result.nodes[0].findings.length, 0)
+})
 
 test('expiry is relative to the offering side; inbound remains open, not locally dangerous from age alone', () => {
   for (const [left, outbound] of [[-1, 'danger'], [0, 'danger'], [windowMs - 1, 'danger'], [windowMs, 'warning']] as const) {

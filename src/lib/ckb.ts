@@ -3,7 +3,6 @@ import { Address, Script } from '@ckb-ccc/core'
 export type CkbNetwork = 'testnet' | 'mainnet' | 'custom'
 
 export const SHANNON_PER_CKB = 100_000_000
-const MIN_LOCK_ARGS_HEX_LEN = 72
 const U128_HEX_LEN = 32
 
 export const CKB_CHAIN_HASHES: Record<string, 'testnet' | 'mainnet'> = {
@@ -77,23 +76,21 @@ async function callCkbRpc<T>(rpcUrl: CkbEndpoint, method: string, params: unknow
   return envelope.result as T
 }
 
-type CkbTransaction = {
+type CkbScript = { code_hash: string; hash_type: string; args: string }
+
+type CkbTxView = {
   transaction: {
     inputs: { previous_output: { tx_hash: string; index: string } }[]
-    outputs: { capacity: string; lock: { code_hash: string; hash_type: string; args: string }; type?: { code_hash: string; hash_type: string; args: string } | null }[]
+    outputs: { capacity: string; lock: CkbScript; type?: CkbScript | null }[]
     outputs_data: string[]
     witnesses: string[]
-  }
-  tx_status: { block_hash?: string; status: string }
+  } | null
+  tx_status: { block_hash?: string | null; status: string }
 }
 
 type CkbBlockHeader = {
   number: string
   timestamp: string
-}
-
-async function getTransaction(rpcUrl: string, txHash: string): Promise<CkbTransaction | null> {
-  return callCkbRpc<CkbTransaction | null>(rpcUrl, 'get_transaction', [txHash])
 }
 
 async function getBlockHeader(rpcUrl: CkbEndpoint, blockHash: string): Promise<CkbBlockHeader | null> {
@@ -137,6 +134,33 @@ function parseEpoch(epoch: bigint): ParsedEpoch {
   return { number: number.toString(), index: index.toString(), length: length.toString(), value: epoch.toString() }
 }
 
+type PaymentHashBytes = 20 | 32
+
+function commitmentReader(hex: string, field: string) {
+  const data = hex.replace(/^0x/i, '')
+  if (!data.length || data.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(data)) {
+    throw new Error(`Invalid ${field} hex`)
+  }
+  let offset = 0
+  function take(bytes: number) {
+    const end = offset + bytes * 2
+    if (end > data.length) throw new Error(`Truncated ${field} at byte ${offset / 2}`)
+    const value = data.slice(offset, end)
+    offset = end
+    return value
+  }
+  return {
+    get remaining() { return (data.length - offset) / 2 },
+    hex: (bytes: number) => '0x' + take(bytes),
+    byte: () => parseInt(take(1), 16),
+    le: (bytes: number) => littleEndianHexToBigInt(take(bytes)),
+    be: (bytes: number) => BigInt('0x' + take(bytes)),
+    finish() {
+      if (offset !== data.length) throw new Error(`Unexpected trailing bytes in ${field} at byte ${offset / 2}`)
+    },
+  }
+}
+
 export type ParsedLockArgs = {
   pubkey_hash: string
   delay_epoch: ParsedEpoch
@@ -144,43 +168,38 @@ export type ParsedLockArgs = {
   htlcs?: string
   settlement_hash?: string
   settlement_flag?: number
+  features?: number
+  payment_hash_bytes?: PaymentHashBytes
 }
 
 export function parseLockArgs(hex: string): ParsedLockArgs {
-  const data = hex.startsWith('0x') ? hex.substring(2) : hex
-  let offset = 0
-  const pubkeyHash = data.substring(offset, offset + 40); offset += 40
-  const delayEpochHex = data.substring(offset, offset + 16)
-  const delayEpoch = littleEndianHexToBigInt(delayEpochHex); offset += 16
-  const versionHex = data.substring(offset, offset + 16)
-  const version = littleEndianHexToBigInt(versionHex); offset += 16
-  const htlcs = data.substring(offset)
+  const reader = commitmentReader(hex, 'lock args')
+  if (!hasV1CommitmentArgs(hex)) throw new Error('V1 lock args must be 36 or 56 bytes')
   return {
-    pubkey_hash: `0x${pubkeyHash}`,
-    delay_epoch: parseEpoch(delayEpoch),
-    version: version.toString(),
-    htlcs: htlcs ? `0x${htlcs}` : '',
+    pubkey_hash: reader.hex(20),
+    delay_epoch: parseEpoch(reader.le(8)),
+    version: reader.be(8).toString(),
+    htlcs: reader.remaining ? reader.hex(reader.remaining) : '',
   }
 }
 
-export function parseLockArgsV2(hex: string): ParsedLockArgs {
-  const data = hex.startsWith('0x') ? hex.substring(2) : hex
-  let offset = 0
-  const pubkeyHash = data.substring(offset, offset + 40); offset += 40
-  const delayEpochHex = data.substring(offset, offset + 16)
-  const delayEpoch = littleEndianHexToBigInt(delayEpochHex); offset += 16
-  const versionHex = data.substring(offset, offset + 16)
-  const version = BigInt('0x' + versionHex); offset += 16
-  const settlementHash = data.substring(offset, offset + 40); offset += 40
-  const settlementFlagHex = data.substring(offset, offset + 2)
-  const settlementFlag = settlementFlagHex ? parseInt(settlementFlagHex, 16) : undefined
-  const result: ParsedLockArgs = {
-    pubkey_hash: `0x${pubkeyHash}`,
-    delay_epoch: parseEpoch(delayEpoch),
-    version: version.toString(),
-    settlement_hash: settlementHash ? `0x${settlementHash}` : '',
+export function parseLockArgsV2(hex: string) {
+  const reader = commitmentReader(hex, 'lock args')
+  if (!hasV2CommitmentArgs(hex)) throw new Error('V2 lock args must be 57 or 58 bytes')
+  const result: ParsedLockArgs & { payment_hash_bytes: PaymentHashBytes } = {
+    pubkey_hash: reader.hex(20),
+    delay_epoch: parseEpoch(reader.le(8)),
+    version: reader.be(8).toString(),
+    settlement_hash: reader.hex(20),
+    settlement_flag: reader.byte(),
+    payment_hash_bytes: 20,
   }
-  if (settlementFlag !== undefined && !isNaN(settlementFlag)) result.settlement_flag = settlementFlag
+  if (reader.remaining) {
+    const features = reader.byte()
+    if (features !== 1) throw new Error(`Unsupported commitment features 0x${features.toString(16).padStart(2, '0')}`)
+    result.features = features
+    result.payment_hash_bytes = 32
+  }
   return result
 }
 
@@ -213,120 +232,100 @@ export type ParsedWitness = {
   error?: string
 }
 
-export function parseWitness(hex: string): ParsedWitness {
-  const data = hex.startsWith('0x') ? hex.substring(2) : hex
-  let offset = 0
-  const emptyWitnessArgs = data.substring(offset, offset + 32); offset += 32
-  const unlockType = parseInt(data.substring(offset, offset + 2), 16); offset += 2
-  const witnessData: ParsedWitness = { empty_witness_args: `0x${emptyWitnessArgs}`, unlock_type: unlockType }
+type CommitmentReader = ReturnType<typeof commitmentReader>
 
-  if (unlockType === 0xFF) {
-    witnessData.revocation = {
-      version: BigInt('0x' + data.substring(offset, offset + 16)).toString(),
-      pubkey: `0x${data.substring(offset + 16, offset + 16 + 64)}`,
-      signature: `0x${data.substring(offset + 16 + 64)}`,
+function readHtlcs(reader: CommitmentReader, count: number, paymentHashBytes: PaymentHashBytes): ParsedHtlc[] {
+  return Array.from({ length: count }, () => {
+    const htlc_type = reader.byte()
+    const payment_amount = reader.le(16).toString()
+    const payment_hash = reader.hex(paymentHashBytes)
+    const remote_htlc_pubkey_hash = reader.hex(20)
+    const local_htlc_pubkey_hash = reader.hex(20)
+    const expiryMs = (reader.le(8) & ((1n << 56n) - 1n)) * 1000n
+    const expiry = new Date(Number(expiryMs))
+    if (Number.isNaN(expiry.getTime())) throw new Error('HTLC expiry is out of range')
+    return {
+      htlc_type,
+      payment_amount,
+      payment_hash,
+      remote_htlc_pubkey_hash,
+      local_htlc_pubkey_hash,
+      htlc_expiry: expiry.toLocaleString('zh-CN'),
+      htlc_expiry_timestamp: expiryMs.toString(),
     }
-  } else if (unlockType === 0xFE) {
-    witnessData.non_pending_htlc = {
-      pubkey: `0x${data.substring(offset, offset + 64)}`,
-      signature: `0x${data.substring(offset + 64)}`,
-    }
-  } else {
-    const pendingHtlcCount = parseInt(data.substring(offset, offset + 2), 16); offset += 2
-    const htlcs: ParsedHtlc[] = []
-    for (let i = 0; i < pendingHtlcCount; i++) {
-      const htlc_type = parseInt(data.substring(offset, offset + 2), 16); offset += 2
-      const paymentAmountHex = data.substring(offset, offset + 32)
-      const payment_amount = littleEndianHexToBigInt(paymentAmountHex); offset += 32
-      const payment_hash = `0x${data.substring(offset, offset + 40)}`; offset += 40
-      const remote_htlc_pubkey_hash = `0x${data.substring(offset, offset + 40)}`; offset += 40
-      const local_htlc_pubkey_hash = `0x${data.substring(offset, offset + 40)}`; offset += 40
-      const htlcExpiryHex = data.substring(offset, offset + 16)
-      let htlc_expiry_ts = littleEndianHexToBigInt(htlcExpiryHex)
-      htlc_expiry_ts = (htlc_expiry_ts & ((1n << 56n) - 1n)) * 1000n; offset += 16
-      htlcs.push({
-        htlc_type,
-        payment_amount: payment_amount.toString(),
-        payment_hash,
-        remote_htlc_pubkey_hash,
-        local_htlc_pubkey_hash,
-        htlc_expiry: new Date(Number(htlc_expiry_ts)).toLocaleString('zh-CN'),
-        htlc_expiry_timestamp: htlc_expiry_ts.toString(),
-      })
-    }
-    const signature = `0x${data.substring(offset, offset + 130)}`; offset += 130
-    const preimage = data.length > offset ? `0x${data.substring(offset, offset + 64)}` : 'N/A'
-    witnessData.pending_htlc = { pending_htlc_count: pendingHtlcCount, htlcs, signature, preimage }
-  }
-  return witnessData
+  })
 }
 
-export function parseWitnessV2(hex: string, paymentHashLen = 20): ParsedWitness {
-  const data = hex.startsWith('0x') ? hex.substring(2) : hex
-  let offset = 0
-  const emptyWitnessArgs = data.substring(offset, offset + 32); offset += 32
-  const unlockCount = parseInt(data.substring(offset, offset + 2), 16); offset += 2
-  const witnessData: ParsedWitness = { empty_witness_args: `0x${emptyWitnessArgs}`, unlock_count: unlockCount }
+function readRevocation(reader: CommitmentReader) {
+  return { version: reader.be(8).toString(), pubkey: reader.hex(32), signature: reader.hex(64) }
+}
 
-  if (unlockCount === 0x00) {
-    witnessData.revocation = {
-      version: BigInt('0x' + data.substring(offset, offset + 16)).toString(),
-      pubkey: `0x${data.substring(offset + 16, offset + 16 + 64)}`,
-      signature: `0x${data.substring(offset + 16 + 64)}`,
-    }
+export function parseWitness(hex: string): ParsedWitness {
+  const reader = commitmentReader(hex, 'witness')
+  const empty_witness_args = reader.hex(16)
+  const unlock_type = reader.byte()
+  const witness: ParsedWitness = { empty_witness_args, unlock_type }
+  if (unlock_type === 0xFF) {
+    witness.revocation = readRevocation(reader)
+  } else if (unlock_type === 0xFE) {
+    witness.non_pending_htlc = { pubkey: reader.hex(32), signature: reader.hex(64) }
   } else {
-    const pendingHtlcCount = parseInt(data.substring(offset, offset + 2), 16); offset += 2
-    const htlcs: ParsedHtlc[] = []
-    for (let i = 0; i < pendingHtlcCount; i++) {
-      const htlc_type = parseInt(data.substring(offset, offset + 2), 16); offset += 2
-      const paymentAmountHex = data.substring(offset, offset + 32)
-      const payment_amount = littleEndianHexToBigInt(paymentAmountHex); offset += 32
-      const payment_hash = `0x${data.substring(offset, offset + paymentHashLen * 2)}`; offset += paymentHashLen * 2
-      const remote_htlc_pubkey_hash = `0x${data.substring(offset, offset + 40)}`; offset += 40
-      const local_htlc_pubkey_hash = `0x${data.substring(offset, offset + 40)}`; offset += 40
-      const htlcExpiryHex = data.substring(offset, offset + 16)
-      let htlc_expiry_ts = littleEndianHexToBigInt(htlcExpiryHex)
-      htlc_expiry_ts = (htlc_expiry_ts & ((1n << 56n) - 1n)) * 1000n; offset += 16
-      htlcs.push({
-        htlc_type,
-        payment_amount: payment_amount.toString(),
-        payment_hash,
-        remote_htlc_pubkey_hash,
-        local_htlc_pubkey_hash,
-        htlc_expiry: new Date(Number(htlc_expiry_ts)).toLocaleString('zh-CN'),
-        htlc_expiry_timestamp: htlc_expiry_ts.toString(),
-      })
-    }
-    const settlement_remote_pubkey_hash = `0x${data.substring(offset, offset + 40)}`; offset += 40
-    const settlement_remote_amount = littleEndianHexToBigInt(data.substring(offset, offset + 32)); offset += 32
-    const settlement_local_pubkey_hash = `0x${data.substring(offset, offset + 40)}`; offset += 40
-    const settlement_local_amount = littleEndianHexToBigInt(data.substring(offset, offset + 32)); offset += 32
-    const unlocks: { unlock_type: number; with_preimage: number; signature: string; preimage: string }[] = []
-    for (let i = 0; i < unlockCount; i++) {
-      const unlock_type = parseInt(data.substring(offset, offset + 2), 16); offset += 2
-      const with_preimage = parseInt(data.substring(offset, offset + 2), 16); offset += 2
-      const signature = `0x${data.substring(offset, offset + 130)}`; offset += 130
-      let preimage = 'N/A'
-      if (with_preimage === 0x01) { preimage = `0x${data.substring(offset, offset + 64)}`; offset += 64 }
-      unlocks.push({ unlock_type, with_preimage, signature, preimage })
-    }
-    witnessData.settlement = {
-      pending_htlc_count: pendingHtlcCount,
-      htlcs,
-      settlement_remote_pubkey_hash,
-      settlement_remote_amount: settlement_remote_amount.toString(),
-      settlement_local_pubkey_hash,
-      settlement_local_amount: settlement_local_amount.toString(),
-      unlocks,
+    const count = reader.byte()
+    if (unlock_type >= count) throw new Error('Invalid HTLC unlock index')
+    witness.pending_htlc = {
+      pending_htlc_count: count,
+      htlcs: readHtlcs(reader, count, 20),
+      signature: reader.hex(65),
+      preimage: reader.remaining ? reader.hex(32) : 'N/A',
     }
   }
-  return witnessData
+  reader.finish()
+  return witness
+}
+
+export function parseWitnessV2(hex: string, paymentHashBytes: PaymentHashBytes): ParsedWitness {
+  const reader = commitmentReader(hex, 'witness')
+  const empty_witness_args = reader.hex(16)
+  const unlock_count = reader.byte()
+  const witness: ParsedWitness = { empty_witness_args, unlock_count }
+  if (unlock_count === 0) {
+    witness.revocation = readRevocation(reader)
+  } else {
+    const count = reader.byte()
+    witness.settlement = {
+      pending_htlc_count: count,
+      htlcs: readHtlcs(reader, count, paymentHashBytes),
+      settlement_remote_pubkey_hash: reader.hex(20),
+      settlement_remote_amount: reader.le(16).toString(),
+      settlement_local_pubkey_hash: reader.hex(20),
+      settlement_local_amount: reader.le(16).toString(),
+      unlocks: Array.from({ length: unlock_count }, () => {
+        const unlock_type = reader.byte()
+        if (unlock_type >= count && unlock_type < 0xFE) throw new Error('Invalid HTLC unlock index')
+        const with_preimage = reader.byte()
+        if (with_preimage > 1) throw new Error('Invalid with_preimage flag')
+        const signature = reader.hex(65)
+        const preimage = with_preimage === 1 ? reader.hex(32) : 'N/A'
+        return { unlock_type, with_preimage, signature, preimage }
+      }),
+    }
+  }
+  reader.finish()
+  return witness
+}
+
+export type CommitmentInput = { lockArgs: string; witness: string; version: '1' | '2' }
+
+export function parseCommitmentInput({ lockArgs, witness, version }: CommitmentInput) {
+  if (version === '1') return { lockArgs: parseLockArgs(lockArgs), witness: parseWitness(witness) }
+  const args = parseLockArgsV2(lockArgs)
+  return { lockArgs: args, witness: parseWitnessV2(witness, args.payment_hash_bytes) }
 }
 
 type CellInfo = {
   args: string
   capacity: bigint
-  lock?: { code_hash: string; hash_type: string; args: string }
+  lock: CkbScript
   outpoint?: { txHash: string; index: number }
   udt_args?: string
   udt_capacity?: bigint
@@ -339,6 +338,8 @@ export type TxMessage = {
   output_cells: CellInfo[]
   fee: string
   udt_fee: string
+  commitment_input: (CommitmentInput & { index: number }) | null
+  parsed_lock_args: ParsedLockArgs | null
   parsed_witness: ParsedWitness | null
   balance_changes: Record<string, BalanceChange>
   block_number: string
@@ -350,51 +351,58 @@ export type TraceItem = {
   msg: TxMessage
 }
 
-async function getTxMessage(rpcUrl: string, commitmentCodeHash: string, txHash: string): Promise<TxMessage> {
-  const txData = await getTransaction(rpcUrl, txHash)
-  if (!txData) throw new Error(`Transaction not found: ${txHash}`)
-  const tx = txData.transaction
-  let parsedWitness: ParsedWitness | null = null
+type TraceInput = { cell: CellInfo; inputIndex: number }
 
-  const inputPromises = tx.inputs.map(async (input, index) => {
+async function getTxMessage(
+  rpcUrl: CkbEndpoint,
+  commitmentCodeHash: string,
+  txData: CkbTxView,
+  previous?: TraceInput,
+): Promise<TxMessage> {
+  const tx = txData.transaction
+  if (!tx) throw new Error('Transaction data unavailable')
+
+  const inputPromises = tx.inputs.map(async (input, i) => {
     const prevTxHash = input.previous_output.tx_hash
     const outputIndex = parseInt(input.previous_output.index, 16)
-    const prevTxData = await getTransaction(rpcUrl, prevTxHash)
-    if (!prevTxData) throw new Error(`Previous tx not found: ${prevTxHash}`)
-    const prevOutput = prevTxData.transaction.outputs[outputIndex]
-    const prevOutputData = prevTxData.transaction.outputs_data[outputIndex]
+    const outpoint = { txHash: prevTxHash.toLowerCase(), index: outputIndex }
+    if (previous?.inputIndex === i) return { ...previous.cell, outpoint }
+    const prevTx = (await getTxView(rpcUrl, prevTxHash))?.transaction
+    const prevOutput = prevTx?.outputs[outputIndex]
+    if (!prevOutput) throw new Error(`Previous output not found: ${prevTxHash}:${outputIndex}`)
     const cell: CellInfo = {
       args: prevOutput.lock.args,
       capacity: BigInt(prevOutput.capacity),
       lock: prevOutput.lock,
-      outpoint: { txHash: prevTxHash.toLowerCase(), index: outputIndex },
+      outpoint,
     }
     if (prevOutput.type) {
       cell.udt_args = prevOutput.type.args
-      cell.udt_capacity = toIntFromBigUint128Le(prevOutputData)
-    }
-    if (prevOutput.lock.code_hash === commitmentCodeHash && !parsedWitness) {
-      try {
-        const witnessHex = tx.witnesses[index]
-        const args = prevOutput.lock.args
-        const argsData = args.startsWith('0x') ? args.slice(2) : args
-        if (argsData.length >= MIN_LOCK_ARGS_HEX_LEN) {
-          const versionHex = argsData.substring(56, 72)
-          const v1 = littleEndianHexToBigInt(versionHex)
-          if (v1 === 1n) {
-            parsedWitness = parseWitness(witnessHex)
-          } else {
-            parsedWitness = parseWitnessV2(witnessHex)
-          }
-        }
-      } catch (e) {
-        parsedWitness = { empty_witness_args: '', error: e instanceof Error ? e.message : String(e) }
-      }
+      cell.udt_capacity = toIntFromBigUint128Le(prevTx.outputs_data[outputIndex])
     }
     return cell
   })
 
   const inputCells = await Promise.all(inputPromises)
+  const index = previous && previous.cell.lock.code_hash.toLowerCase() === commitmentCodeHash.toLowerCase()
+    ? previous.inputIndex
+    : findCommitmentCell(inputCells, commitmentCodeHash)
+  let commitmentInput: TxMessage['commitment_input'] = null
+  let parsedLockArgs: ParsedLockArgs | null = null
+  let parsedWitness: ParsedWitness | null = null
+  if (index >= 0) {
+    const lockArgs = inputCells[index].args
+    const version = hasV1CommitmentArgs(lockArgs) ? '1' : '2'
+    commitmentInput = { index, lockArgs, witness: tx.witnesses[index] ?? '', version }
+    try {
+      const parsed = parseCommitmentInput(commitmentInput)
+      parsedLockArgs = parsed.lockArgs
+      parsedWitness = parsed.witness
+    } catch (e) {
+      parsedWitness = { empty_witness_args: '', error: e instanceof Error ? e.message : String(e) }
+    }
+  }
+
   const outputCells: CellInfo[] = tx.outputs.map((output, i) => {
     const cell: CellInfo = { args: output.lock.args, capacity: BigInt(output.capacity), lock: output.lock }
     if (output.type) {
@@ -445,6 +453,8 @@ async function getTxMessage(rpcUrl: string, commitmentCodeHash: string, txHash: 
     output_cells: outputCells,
     fee: fee.toString(),
     udt_fee: udtFee.toString(),
+    commitment_input: commitmentInput,
+    parsed_lock_args: parsedLockArgs,
     parsed_witness: parsedWitness,
     balance_changes,
     block_number,
@@ -452,78 +462,37 @@ async function getTxMessage(rpcUrl: string, commitmentCodeHash: string, txHash: 
   }
 }
 
-async function getLnCellDeathHash(rpcUrl: string, txHash: string): Promise<{ txHash: string | null; codeHash: string | null }> {
-  const txData = await getTransaction(rpcUrl, txHash)
-  if (!txData) return { txHash: null, codeHash: null }
-  const cellLock = txData.transaction.outputs[0].lock
-  const txs = await getTransactions(rpcUrl, { script: cellLock, script_type: 'lock', script_search_mode: 'exact' })
-  if (txs?.objects?.length === 2) {
-    return { txHash: txs.objects[1].tx_hash, codeHash: cellLock.code_hash }
-  }
-  return { txHash: null, codeHash: null }
-}
-
 export async function getLnTxTrace(
-  rpcUrl: string,
+  rpcUrl: CkbEndpoint,
   commitmentCodeHash: string,
   openChannelTxHash: string,
   onStep?: (count: number) => void,
 ): Promise<TraceItem[]> {
-  const txTrace: TraceItem[] = []
-  const msg = await getTxMessage(rpcUrl, commitmentCodeHash, openChannelTxHash)
-  txTrace.push({ tx_hash: openChannelTxHash, msg })
-  onStep?.(txTrace.length)
+  const trace: TraceItem[] = []
+  let txHash = openChannelTxHash
+  let view = await getTxView(rpcUrl, txHash)
+  if (!view?.transaction) throw new Error(`Transaction not found: ${txHash}`)
+  let previous: TraceInput | undefined
+  const visited = new Set<string>()
+  while (!visited.has(txHash.toLowerCase())) {
+    visited.add(txHash.toLowerCase())
+    const msg = await getTxMessage(rpcUrl, commitmentCodeHash, view, previous)
+    trace.push({ tx_hash: txHash, msg })
+    onStep?.(trace.length)
+    if (!commitmentCodeHash) break
 
-  const { txHash: nextTx } = await getLnCellDeathHash(rpcUrl, openChannelTxHash)
-  if (nextTx) {
-    const nextMsg = await getTxMessage(rpcUrl, commitmentCodeHash, nextTx)
-    txTrace.push({ tx_hash: nextTx, msg: nextMsg })
-    onStep?.(txTrace.length)
-
-    let currentTx: string | null = nextTx
-    while (currentTx) {
-      const result = await getLnCellDeathHash(rpcUrl, currentTx)
-      if (!result.txHash) break
-      const newMsg = await getTxMessage(rpcUrl, commitmentCodeHash, result.txHash)
-      txTrace.push({ tx_hash: result.txHash, msg: newMsg })
-      onStep?.(txTrace.length)
-      if (result.codeHash !== commitmentCodeHash) break
-      currentTx = result.txHash
-    }
+    const commitmentIndex = findCommitmentCell(msg.output_cells, commitmentCodeHash)
+    const funding = commitmentIndex < 0 && trace.length === 1 && !msg.commitment_input
+    const index = funding ? 0 : commitmentIndex
+    const cell = msg.output_cells[index]
+    if (!cell) break
+    const spender = await findSpendingTx(rpcUrl, cell.lock, txHash, index, funding)
+    if (!spender) break
+    previous = { cell, inputIndex: spender.inputIndex }
+    txHash = spender.txHash
+    view = spender.view
   }
-  return txTrace
-}
-
-export async function fetchAndParseTx(
-  rpcUrl: string,
-  txHash: string,
-): Promise<{ lockArgs: string; witness: string; version: string }> {
-  const tx = await getTransaction(rpcUrl, txHash)
-  if (!tx) throw new Error('Transaction not found.')
-  const witness = tx.transaction.witnesses[0]
-  const previousTxHash = tx.transaction.inputs[0].previous_output.tx_hash
-  const prevTx = await getTransaction(rpcUrl, previousTxHash)
-  if (!prevTx) throw new Error('Previous transaction not found.')
-  const lockArgs = prevTx.transaction.outputs[0].lock.args
-  const argsData = lockArgs.startsWith('0x') ? lockArgs.slice(2) : lockArgs
-  let version = '2'
-  if (argsData.length >= MIN_LOCK_ARGS_HEX_LEN) {
-    const versionHex = argsData.substring(56, 72)
-    const v1 = littleEndianHexToBigInt(versionHex)
-    if (v1 === 1n) version = '1'
-  }
-  return { lockArgs, witness, version }
-}
-
-type CkbScript = { code_hash: string; hash_type: string; args: string }
-
-type CkbTxView = {
-  transaction: {
-    inputs: { previous_output: { tx_hash: string; index: string } }[]
-    outputs: { capacity: string; lock: CkbScript }[]
-    witnesses: string[]
-  } | null
-  tx_status: { status: string; block_hash?: string | null }
+  return trace
 }
 
 type SpendingTx = { txHash: string; view: CkbTxView; inputIndex: number }
@@ -589,23 +558,23 @@ const MAX_SETTLEMENT_STEPS = 32
 const EPOCH_DURATION_MS = 4 * 60 * 60 * 1000
 
 function scriptArgsByteLength(args: string): number {
-  return (args.startsWith('0x') ? args.length - 2 : args.length) / 2
+  return (/^0x/i.test(args) ? args.length - 2 : args.length) / 2
 }
 
-function hasCommitmentArgs(args: string): boolean {
+function hasV1CommitmentArgs(args: string): boolean {
+  const len = scriptArgsByteLength(args)
+  return len === 36 || len === 56
+}
+
+function hasV2CommitmentArgs(args: string): boolean {
   const len = scriptArgsByteLength(args)
   return len === COMMITMENT_ARGS_LEGACY_LEN || len === COMMITMENT_ARGS_FEATURES_LEN
 }
 
-function findCommitmentOutput(outputs: { lock: CkbScript }[], codeHash: string): number {
+function findCommitmentCell(cells: { lock: CkbScript }[], codeHash: string): number {
   const target = codeHash.toLowerCase()
-  if (target) return outputs.findIndex((o) => o.lock.code_hash.toLowerCase() === target)
-  return outputs.findIndex((o) => hasCommitmentArgs(o.lock.args))
-}
-
-function settlementPaymentHashLen(lockArgs: string): number {
-  if (scriptArgsByteLength(lockArgs) !== COMMITMENT_ARGS_FEATURES_LEN) return 20
-  return parseInt(lockArgs.slice(-2), 16) & 1 ? 32 : 20
+  if (target) return cells.findIndex((cell) => cell.lock.code_hash.toLowerCase() === target)
+  return cells.findIndex((cell) => hasV2CommitmentArgs(cell.lock.args))
 }
 
 function commitmentDelayMs(lockArgs: string): number | null {
@@ -649,8 +618,15 @@ function findSpentInputIndex(view: CkbTxView, txHash: string, index: number): nu
   )
 }
 
-async function findSpendingTx(rpcUrl: CkbEndpoint, lock: CkbScript, txHash: string, index: number): Promise<SpendingTx | null> {
+async function findSpendingTx(
+  rpcUrl: CkbEndpoint,
+  lock: CkbScript,
+  txHash: string,
+  index: number,
+  requireUniqueLock = false,
+): Promise<SpendingTx | null> {
   const res = await getTransactions(rpcUrl, { script: lock, script_type: 'lock', script_search_mode: 'exact' }, 'asc', '0x64')
+  if (requireUniqueLock && res?.objects?.length !== 2) return null
   const candidates = Array.from(new Set((res?.objects ?? []).filter((o) => o.io_type === 'input').map((o) => o.tx_hash)))
   for (const candidate of candidates) {
     const view = await getTxView(rpcUrl, candidate)
@@ -677,10 +653,10 @@ function parseSettlementStep(
     remoteAmount: null,
     unlocks: [],
   }
-  if (!witness || !hasCommitmentArgs(lockArgs)) return step
+  if (!witness || !hasV2CommitmentArgs(lockArgs)) return step
   let parsed: ParsedWitness
   try {
-    parsed = parseWitnessV2(witness, settlementPaymentHashLen(lockArgs))
+    parsed = parseCommitmentInput({ lockArgs, witness, version: '2' }).witness
   } catch {
     return step
   }
@@ -780,7 +756,7 @@ export async function traceCommitmentSettlement(
 
   let cellTxHash = closing.txHash
   let outputs = closing.view.transaction.outputs
-  let cellIndex = findCommitmentOutput(outputs, commitmentCodeHash)
+  let cellIndex = findCommitmentCell(outputs, commitmentCodeHash)
   if (cellIndex < 0) {
     report.status = 'cooperative'
     return report
@@ -809,7 +785,7 @@ export async function traceCommitmentSettlement(
       report.status = 'revoked'
       return report
     }
-    const nextIndex = findCommitmentOutput(spender.view.transaction.outputs, cell.lock.code_hash)
+    const nextIndex = findCommitmentCell(spender.view.transaction.outputs, cell.lock.code_hash)
     if (nextIndex < 0) {
       report.status = 'settled'
       return report
