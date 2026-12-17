@@ -156,7 +156,13 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
 
 两个节点须互认公钥且通道数据完整。`confirmClearedForward` 要求本轮上游和中间 funding 均存活，末端强关已结算且有唯一的超时退款凭据。上一跳标为 `forwardingEnded`，通过 `nextHopRefund` 引用末端交易。末端标为 `outboundRefund`。保留原始 TLC 和单侧收付结果，其他转发及独立告警仍单独判定。
 
-上游已退款且中间 TLC 仍可见时，按以下规则关联跨节点凭据。相邻节点须互认公钥，共享同一链、funding outpoint、通道 ID，且双方已移除的 TLC 的 ID、完整支付哈希、金额、资产和到期时间一致。仅在下一跳有唯一配对的出站超时退款凭据时，标为 `nextHopRefund` 并保留中间通道待核实状态。过期或冲突证据不能降级。强关结算时，双方余额仍在且存在未到期 HTLC 时显示 `awaitingHtlcs`，已到期出站风险和通道状态冲突独立检查。
+对唯一配对的转发，两条独立通道均为 `ChannelReady`、本轮 funding 检查均为 `fundingLive`、双向 TLC 锁定余额均为零且两侧都已 `RemoveAckConfirmed` 时，标为 `offchainCompleted`。两侧收付结果仍为 `unknown`。这条规则和下方的 `endsRefunded` 都要求资产类别一致、入站金额不小于出站金额且到期更晚。
+
+上游已退款且中间 TLC 仍可见时，`correlateRefunds` 按跨节点凭据关联下一跳。相邻节点须互认公钥，共享同一链、funding outpoint、通道 ID，且双方已确认移除的 TLC 的 ID、完整支付哈希、金额、资产类别和到期时间一致。中间通道本轮 funding 必须存活，下一跳须有唯一配对的出站超时退款凭据。过期或冲突证据不能降低风险级别。
+
+两端强关交易均已确认，且中间通道出站与对端入站锁定余额相同、双方均能用其他支付的活动 TLC 完全解释该余额时，上一跳标为 `endsRefunded`，下一跳保留 `outboundRefund`。中间 TLC 没有本地退款凭据，历史收付结果仍为 `unknown`。余额缺失或无法核实时保留 `nextHopRefund` 待核实。网页、CLI 与 CI 均按 Payment Hash 分别统计正常标记，同一哈希下的其他转发仍独立判定。
+
+强关结算时，双方余额仍在且存在未到期 HTLC 时显示 `awaitingHtlcs`，已到期出站风险和通道状态冲突独立检查。
 
 消息使用网页的中文判定文本。发送前过滤节点名、校验哈希和通道 ID，只引用允许的 RPC 错误类别。[Discord Webhook](https://docs.discord.com/developers/resources/webhook#execute-webhook) 使用 `wait=true` 等待确认，正常摘要禁用所有提醒，异常时通过 [allowed_mentions](https://docs.discord.com/developers/resources/message#allowed-mentions-object) 只允许目标用户。遇到 HTTP 429 且服务端要求等待不超过 30 秒时重试一次。
 

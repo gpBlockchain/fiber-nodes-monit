@@ -157,13 +157,13 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 | 🟡 待核实摘要 | 巡检完整，仅有转发不匹配、收付结果未知等待核实记录 | 否 | 通过 |
 | 🟢 巡检正常 | 巡检完整且未发现风险，含默认按已处理展示的空查询及正常等待 HTLC 的强关通道 | 否 | 通过 |
 
-网页和 Discord 单独显示「TLC 查询为空」的 Payment Hash 数量。可用 `./fiber-monitor check --evidence` 查看 `counts.emptyTlcPayments` 和每条转发的 `verdict`。一笔支付有多条空查询时只计一次，同一笔支付的其他风险仍单独上报。
+网页和 Discord 分别统计「两端已退款，中间 TLC 已移除」「链下处理完成」和「TLC 查询为空」。运行 `./fiber-monitor check --evidence` 可查看 `counts.endsRefundedPayments`、`counts.offchainCompletedPayments`、`counts.emptyTlcPayments` 和每条转发的 `verdict`。每类按 Payment Hash 去重，同一笔支付的其他风险仍单独上报。
 
 读取不完整、配置错误、执行或归档失败会单独报告巡检异常，提醒用户 `802020984097734656` 并使工作流失败。投递失败也会使工作流失败。消息优先展示紧急支付的完整 Payment Hash 和通道信息，待核实项按节点和原因合并。
 
 ### 查询加密巡检历史
 
-每次生成有效报告后，CI 将本次快照加密保存为 Actions Artifact，保留 30 天。收付证据包括当时仍可见的 TLC、上下游通道状态、强关和链上结算交易。如果上游已经链上退款且中间通道两侧仍列出已移除的 TLC，下一跳退款只作为辅助凭据，中间通道仍标为待核实。
+每次生成有效报告后，CI 将本次快照加密保存为 Actions Artifact，保留 30 天。收付证据包括当时仍可见的 TLC、上下游通道状态、强关和链上结算交易。核对跨节点退款时，`route.nextHopRefund` 保留下一跳的实际退款交易。中间 TLC 的链下收付结果仍为 `unknown`。
 
 在有密钥的机器上，将 Discord 运行链接末尾的数字作为 `RUN_ID`，`HASH` 使用完整的 32 字节 Payment Hash。可将多次运行下载到同一目录，查询结果按时间排序。
 
@@ -252,7 +252,9 @@ Agent 先读 `status` 判断本次数据是否完整，再读 `verdict` 和 `nod
 | `outboundRefund` | 出站款项已退回本方 |
 | `forwardingEnded` | 下游已退款，转发已结束。相邻节点唯一指向同一条已清理的中间 TLC，入站已确认移除，上游和中间通道均无锁定余额，末端链上超时退款已确认。该项不进入待核实列表 |
 | `tlcLookupEmpty` | TLC 查询为空，默认已处理。可见一侧已确认移除，另一侧通道查询成功但未返回对应 TLC，链上未发现相反证据。仅作正常标记，不推断历史付款成功、失败或退款 |
-| `nextHopRefund` | 上游和下一跳均有退款凭据，中间通道收付仍待核实 |
+| `endsRefunded` | 两端已退款，中间 TLC 已移除。上游与末端均已链上超时退款，中间通道双方确认移除且该方向锁定余额为零或可由其他支付完全解释。该项正常，历史收付结果未知 |
+| `offchainCompleted` | 链下处理完成。两侧 TLC 已确认移除，两条通道均为 `ChannelReady`、Funding 存活且双向锁定余额均为零。该项正常，历史收付结果未知 |
+| `nextHopRefund` | 上游和下一跳均有退款凭据，但中间通道余额或其他转发证据不足，仍待核实 |
 | `cooperativeClosed` | 已处理完成。唯一配对的两侧 TLC 均为 `RemoveAckConfirmed`，两条通道的收发 TLC 锁定余额均为零，且 Fiber 和本次链上查询均确认协商关闭。该项不进入待核实列表 |
 | `unverified` / `unmatched` / `outboundRemoved` | 缺少收付凭据、无法唯一配对或出站已移除而入站未结 |
 
@@ -262,7 +264,7 @@ Agent 先读 `status` 判断本次数据是否完整，再读 `verdict` 和 `nod
 
 ### 链上检查与退出码
 
-`--onchain auto` 默认检查进行中的强关通道、唯一配对转发中已结算的强关通道，满足移除确认和零锁定余额条件的协商关闭通道，以及两端唯一指向已清理中间 TLC 的候选转发路径。精确哈希查询或一侧确认移除且关联 TLC 查询为空时，均检查两端的 funding cell。`tlc --onchain all` 覆盖全部强关通道、所有 TLC 所在通道以及它们引用的转发通道。`force-close --onchain all` 仅核对强关通道。`--onchain off` 只读取 Fiber，此时已付未收风险为零也无法排除链上风险。主网和测试网默认使用内置公共 CKB RPC，会发送追踪所需的交易哈希、outpoint 和锁脚本。自定义链或需要指定单链 RPC 时传入 `--ckb-rpc URL`。默认每个 RPC 10 秒超时，可用 `--timeout-ms` 调整。安全窗口默认为 160 分钟，可用 `--window-minutes` 调整。
+`--onchain auto` 默认检查进行中的强关通道、唯一配对转发中已结算的强关通道、已确认移除的链下 TLC 所在通道、满足移除确认和零锁定余额条件的协商关闭通道，以及两端唯一指向已清理中间 TLC 的候选转发路径。精确哈希查询或一侧确认移除且关联 TLC 查询为空时，均检查两端的 funding cell。`tlc --onchain all` 覆盖全部强关通道、所有 TLC 所在通道以及它们引用的转发通道。`force-close --onchain all` 仅核对强关通道。`--onchain off` 只读取 Fiber，此时已付未收风险为零也无法排除链上风险。主网和测试网默认使用内置公共 CKB RPC，会发送追踪所需的交易哈希、outpoint 和锁脚本。自定义链或需要指定单链 RPC 时传入 `--ckb-rpc URL`。默认每个 RPC 10 秒超时，可用 `--timeout-ms` 调整。安全窗口默认为 160 分钟，可用 `--window-minutes` 调整。
 
 除帮助外，正常执行向标准输出写入一份 `schemaVersion: 1` 的 JSON。默认单行，`--pretty` 可缩进。参数或配置错误向标准错误输出 JSON。Agent 应同时读取退出码和输出，部分失败时仍有可用数据。
 

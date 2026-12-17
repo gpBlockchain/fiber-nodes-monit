@@ -195,6 +195,37 @@ test('confirmed cooperative closes finish the transfer without asserting fulfill
   assert.equal(inspection.paymentLevels.size, 0)
 })
 
+test('off-chain completion needs two fresh live cells, confirmed removals and no inconsistent balances or links', () => {
+  type Pair = ReturnType<typeof cooperativePair>
+  const changes: ((p: Pair, check: OnchainCheck) => void)[] = [
+    p => { p.inbound.tlcs[0].progress = 'removing' },
+    p => { p.outbound.tlcs[0].progress = 'active' },
+    p => { p.inbound.receivedTlcBalance = null },
+    p => { p.outbound.offeredTlcBalance = '0x1' },
+    p => { p.outbound.outpoint = p.inbound.outpoint },
+    p => { p.outbound.tlcs[0].forwardingTlcId = '4' },
+    p => { p.inbound.tlcs[0].expiryMs = p.outbound.tlcs[0].expiryMs },
+    p => { p.inbound.tlcs[0].amount = '1' },
+    p => { p.outbound.phase = 'stale' },
+    (_, c) => { c.checkedAt-- },
+    (_, c) => { c.status = 'error' },
+    (_, c) => { c.report!.truncated = true },
+    (_, c) => { c.report!.status = 'settled' },
+  ]
+  for (const change of changes) {
+    const p = cooperativePair()
+    for (const channel of p.channels) {
+      channel.phase = 'offchain'
+      p.checks[checkKeyOf(channel)!].report!.status = 'fundingLive'
+    }
+    assert.equal(p.read().group.routes[0].verdict, 'offchainCompleted')
+    change(p, p.checks[checkKeyOf(p.outbound)!])
+    const { inspection } = p.read()
+    assert.equal(inspection.counts.offchainCompletedPayments, 0, change.toString())
+    assert.notEqual(inspection.verdict, 'clear', change.toString())
+  }
+})
+
 test('a missing referenced TLC on either side is marked as handled while the payment outcome stays unknown', () => {
   for (const side of ['inbound', 'outbound'] as const) {
     const p = cooperativePair()
@@ -570,6 +601,16 @@ test('a completed cooperative pair cannot mask another relay losing funds on the
   assert.equal(inspection.counts.possibleLoss, 1)
   assert.equal(inspection.counts.paidAtRisk, 1)
   assert.equal(inspection.counts.findings, 1)
+  for (const channel of [pair.inbound, pair.outbound]) {
+    channel.phase = 'offchain'
+    checks[checkKeyOf(channel)!].report!.status = 'fundingLive'
+  }
+  const live = buildTlcMonitorData(scan, checks, now, windowMs)
+  const liveResult = inspectTlcSafety(scan, checks, live)
+  assert.deepEqual(live.payments[0].routes.map(r => r.verdict), ['mismatch', 'offchainCompleted'])
+  assert.equal(liveResult.verdict, 'danger')
+  assert.equal(liveResult.counts.possibleLoss, 1)
+  assert.equal(liveResult.counts.offchainCompletedPayments, 1)
   pair.outbound.tlcs = []
   const missing = buildTlcMonitorData(scan, checks, now, windowMs)
   const result = inspectTlcSafety(scan, checks, missing)
@@ -742,12 +783,12 @@ function twoRelays() {
   function read() {
     const data = buildTlcMonitorData(scan, checks, now, windowMs)
     return { data, inspection: inspectTlcSafety(scan,checks,data),
-      route: data.payments[0].routes.find(route=>route.first.channel===first)! }
+      route: data.payments.flatMap(group => group.routes).find(route => route.first.channel === first)! }
   }
   return { read, channels, out, incoming, end, checks, nodes }
 }
 
-test('an exact shared transfer with a downstream timeout is a review, never a local refund receipt', () => {
+test('a shared transfer with missing balance data stays under review, never a local refund receipt', () => {
   const { read } = twoRelays()
   const { data, inspection, route } = read()
   assert.equal(route.verdict, 'nextHopRefund')
@@ -758,6 +799,51 @@ test('an exact shared transfer with a downstream timeout is a review, never a lo
   assert.equal(inspection.paymentLevels.get(data.payments[0].hash), 'review')
   assert.deepEqual(inspection.nodes[0].findings[0].nextHopRefund,
     { node: 'next', channelId: 'down', txHash: 'outbound-receipt' })
+})
+
+test('two refunds and a removed middle transfer clear without treating the final refund as a middle receipt', () => {
+  const p = twoRelays()
+  p.out.offeredTlcBalance = p.incoming.receivedTlcBalance = '0x0'
+  assert.deepEqual(autoOnchainChannels(p.channels), p.channels)
+  const { data, inspection, route } = p.read()
+  assert.deepEqual(data.payments[0].routes.map(r => r.verdict), ['endsRefunded', 'outboundRefund'])
+  assert.equal(data.payments[0].severity, 'ok')
+  assert.equal(inspection.verdict, 'clear')
+  assert.equal(inspection.counts.endsRefundedPayments, 1)
+  assert.equal(inspection.counts.findings, 0)
+  assert.equal(inspection.paymentLevels.size, 0)
+  assert.equal(route.nextHopRefund?.txHash, 'outbound-receipt')
+  assert.equal(route.inbound?.assessment.settledTxHash, 'inbound-receipt')
+  assert.equal(route.outbound?.assessment.settledTxHash, null)
+  assert.equal(settlementOutcome(route.outbound!), 'unknown')
+  assert.equal(settlementOutcome(data.payments[0].routes[1].inbound!), 'unknown')
+  p.checks[checkKeyOf(p.end)!].report!.commitmentTxStatus = 'pending'
+  assert.equal(p.read().inspection.verdict, 'review')
+  p.checks[checkKeyOf(p.end)!].report!.commitmentTxStatus = 'committed'
+  p.checks[checkKeyOf(p.end)!].report!.steps[0].unlocks[0].kind = 'htlcPreimage'
+  const paid = p.read()
+  assert.equal(paid.inspection.verdict, 'warning')
+  assert.equal(paid.inspection.counts.endsRefundedPayments, 0)
+  assert.equal(paid.inspection.counts.paidAtRisk, 1)
+})
+
+test('the shared channel may lock funds only for other payments with balances accounted for on both nodes', () => {
+  const p = twoRelays()
+  for (const [c, tag] of [[p.out, 'Outbound'], [p.incoming, 'Inbound']] as const) {
+    c.tlcs.push(nodeChannel('ChannelReady', [{
+      ...pending({ [tag]: 'Committed' }, windowMs * 2), payment_hash: fundingHash, id: '0xf',
+    }], c.nodeId, c.channelId).tlcs[0])
+  }
+  p.out.offeredTlcBalance = '0x63'
+  p.incoming.receivedTlcBalance = '99'
+  assert.equal(p.read().route.verdict, 'endsRefunded')
+  assert.equal(p.read().inspection.verdict, 'clear')
+  p.incoming.receivedTlcBalance = '100'
+  assert.equal(p.read().route.verdict, 'nextHopRefund')
+  p.incoming.receivedTlcBalance = '99'
+  p.out.tlcs[1].paymentHash = p.out.tlcs[0].paymentHash
+  assert.equal(p.read().inspection.verdict, 'review')
+  assert.equal(p.read().inspection.counts.endsRefundedPayments, 0)
 })
 
 function clearedMiddle() {

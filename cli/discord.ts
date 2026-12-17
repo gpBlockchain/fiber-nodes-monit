@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { run } from './report'
 import type { InspectionFinding, InspectionVerdict } from '../src/lib/tlcInspection'
-import { summarizeInspection, type NoticeLevel } from '../src/lib/inspectionSummary.ts'
+import { processingNotes, summarizeInspection, type NoticeLevel } from '../src/lib/inspectionSummary.ts'
 
 type CheckReport = Extract<Awaited<ReturnType<typeof run>>['output'], { verdict: InspectionVerdict }>
 type Notification = { alert: boolean; content: string }
@@ -104,9 +104,8 @@ export async function buildNotification(raw: string, env: NodeJS.ProcessEnv): Pr
     if (Number.isSafeInteger(counts.awaitingHtlcs) && counts.awaitingHtlcs > 0) {
       summary.push(`强关通道中有 ${counts.awaitingHtlcs} 条正在等待未到期 HTLC 结算。`)
     }
-    if (Number.isSafeInteger(counts.emptyTlcPayments) && counts.emptyTlcPayments > 0) {
-      summary.push(t.inspection.emptyTlc(counts.emptyTlcPayments))
-    }
+    const notes = processingNotes(counts, t.inspection)
+    if (notes.length) summary.push(notes.join(' · '))
     if (archiveFailed) summary.unshift('加密巡检记录保存失败，请检查工作流。')
     if (level === 'clear') {
       summary.push(nodes.slice(0, 10).map((n, i) => nodeLabel(n.node, i)).join(' · ') + (nodes.length > 10 ? ' …' : ''))
