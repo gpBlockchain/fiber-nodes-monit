@@ -4,14 +4,17 @@ import { DEFAULT_SAFETY_WINDOW_MINUTES, paymentFilters } from '../src/lib/tlcMon
 import type { MonitoredNode } from '../src/lib/storage'
 
 export const usage = `fiber-monitor [check | tlc | payment HASH | force-close | overview] [options]
+fiber-monitor history FILE_OR_DIR [--hash HASH] [--pretty]
 
 Read-only Fiber monitoring. Run from the repository after npm ci.
   check               Full TLC safety check. Per-node verdicts and findings.
-                      Checks all relevant channels, exits 0 only when clear.
+                      Exits 0 only when clear unless --fail-on warning is set.
   tlc                 All Payment Hash groups, highest risk first (default)
   payment HASH        Check both channels and TLCs for an exact 32-byte hash.
   force-close         Force-closed channels, including channels without TLCs
   overview            Node availability, chain, peers, channels and latency
+  history             Read encrypted inspection archives offline using
+                      FIBER_HISTORY_KEY or ~/.config/fiber-monitor/history.key
 
 Choose one source:
   --node [NAME=]URL   Fiber HTTP(S) endpoint. Repeat for multiple nodes.
@@ -33,7 +36,9 @@ Scan options:
   --window-minutes N  Safety window (default ${DEFAULT_SAFETY_WINDOW_MINUTES})
   --timeout-ms N      Per RPC timeout (default 10000)
   --summary           Omit payment, force-close and individual finding details
-  --fail-on LEVEL     risk, danger or attention (before --filter)
+  --evidence          Include payment routes and force closes in a check report
+  --fail-on LEVEL     check: warning (review-only reports exit 0)
+                      Other scans: risk, danger or attention (before --filter)
   --json              Compact JSON (default)
   --pretty            Indent JSON
   -h, --help          Show this help
@@ -160,6 +165,7 @@ function parse(argv: string[]) {
         'timeout-ms': { type: 'string' },
         'fail-on': { type: 'string' },
         summary: { type: 'boolean' },
+        evidence: { type: 'boolean' },
         pretty: { type: 'boolean' },
         json: { type: 'boolean' },
       },
@@ -186,17 +192,17 @@ export function parseOptions(argv: string[]) {
   if (hash !== undefined && !/^0x[0-9a-f]{64}$/.test(hash)) throw new UsageError('Expected a 0x-prefixed 32-byte payment hash')
   const filter = choice(values.filter ?? 'all', paymentFilters, 'filter')
   const onchain = choice(values.onchain ?? (command === 'check' ? 'all' : 'auto'), ['auto', 'off', 'all'], 'onchain')
-  if (command === 'check' && (onchain !== 'all' || values['fail-on'] !== undefined)) {
-    throw new UsageError('check requires full on-chain coverage and fixed exit codes. Use tlc for custom options.')
-  }
+  if (command === 'check' && onchain !== 'all') throw new UsageError('check requires full on-chain coverage.')
+  if (values.evidence && (command !== 'check' || values.summary)) throw new UsageError('--evidence requires check without --summary')
   const ckbUrl = values['ckb-rpc'] ?? (command === 'check' ? process.env.FIBER_CKB_RPC_URL || undefined : undefined)
   const ckbRpc = ckbUrl === undefined ? undefined : endpoint(ckbUrl, 'CKB RPC')
   if (ckbRpc && onchain === 'off') throw new UsageError('--ckb-rpc conflicts with --onchain off')
-  const failOn = values['fail-on'] === undefined ? undefined : choice(values['fail-on'], ['risk', 'danger', 'attention'], 'fail-on')
+  const failOn = values['fail-on'] === undefined ? undefined :
+    choice(values['fail-on'], command === 'check' ? ['warning'] : ['risk', 'danger', 'attention'], 'fail-on')
   const windowMinutes = positive(values['window-minutes'] ?? String(DEFAULT_SAFETY_WINDOW_MINUTES), 'window-minutes', Math.floor(Number.MAX_SAFE_INTEGER / 60000))
   const timeoutMs = positive(values['timeout-ms'] ?? '10000', 'timeout-ms', 2_147_483_647)
   const nodes = readNodes(values.config, values.node)
-  return { command, hash, filter, onchain, ckbRpc, failOn, windowMinutes, timeoutMs, nodes, summary: values.summary, pretty: values.pretty }
+  return { command, hash, filter, onchain, ckbRpc, failOn, windowMinutes, timeoutMs, nodes, summary: values.summary, evidence: values.evidence, pretty: values.pretty }
 }
 
 export type Options = NonNullable<ReturnType<typeof parseOptions>>

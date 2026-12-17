@@ -48,8 +48,17 @@ function rpcFailure(report: CheckReport, node: string, finding: InspectionFindin
   return ''
 }
 
-function notice(alert: boolean, text: string, link: string): Notification {
-  const title = alert ? `🚨 <@${alertUser}> **Fiber TLC 巡检异常**` : '✅ **Fiber TLC 巡检正常**'
+type NoticeLevel = 'loss' | 'risk' | 'review' | 'clear' | 'error'
+
+function notice(level: NoticeLevel, text: string, link: string): Notification {
+  const alert = level !== 'review' && level !== 'clear'
+  const title = {
+    loss: `🔴 <@${alertUser}> **Fiber TLC 疑似亏损**`,
+    risk: `🟠 <@${alertUser}> **Fiber TLC 资金风险**`,
+    error: `🟠 <@${alertUser}> **Fiber TLC 巡检异常**`,
+    review: '🟡 **Fiber TLC 待核实摘要**',
+    clear: '🟢 **Fiber TLC 巡检正常**',
+  }[level]
   return { alert, content: [title, text, link].filter(Boolean).join('\n') }
 }
 
@@ -60,9 +69,9 @@ export async function buildNotification(raw: string, env: NodeJS.ProcessEnv): Pr
     ? `[查看运行记录](<https://github.com/${repo}/actions/runs/${id}>)` : ''
   const code = env.CHECK_EXIT_CODE
   const outcome = env.CHECK_OUTCOME
-  if (outcome === 'skipped') return notice(true, '巡检未执行，请检查代码检出、Node.js 和依赖安装步骤。', link)
-  if (code === '2') return notice(true, '节点配置无效，请检查 Actions 中的 Fiber 节点配置和认证信息。', link)
-  if (!code) return notice(true, '巡检超时或意外中断，未取得退出码。', link)
+  if (outcome === 'skipped') return notice('error', '巡检未执行，请检查代码检出、Node.js 和依赖安装步骤。', link)
+  if (code === '2') return notice('error', '节点配置无效，请检查 Actions 中的 Fiber 节点配置和认证信息。', link)
+  if (!code) return notice('error', '巡检超时或意外中断，未取得退出码。', link)
   try {
     const report: CheckReport = JSON.parse(raw)
     const { nodes, counts, status, verdict } = report
@@ -77,38 +86,72 @@ export async function buildNotification(raw: string, env: NodeJS.ProcessEnv): Pr
     const { translations: { zh: t } } = await import('../src/lib/i18n.ts')
     const labels = { ...t.tlcReasonLabels, ...t.fcResultLabels, ...t.flow.verdict, ...t.inspection.reasons }
     const findings = nodes.flatMap((node, index) => (node.findings ?? []).map(finding => ({ node, index, finding })))
-    const alert = outcome !== 'success' || code !== '0' || status !== 'complete' || verdict !== 'clear' ||
-      counts.failedNodes !== 0 || counts.incompleteNodes !== 0 || counts.findings !== 0 || findings.length > 0 ||
-      counts.paidAtRisk !== 0 || counts.possibleLoss !== 0 || counts.checkedChannels !== report.onchain.selectedChannels ||
-      report.nodeErrors.length !== 0 || report.peerErrors.length !== 0 || report.onchain.issues.length !== 0 ||
-      nodes.some(node => node.complete !== true || node.verdict !== 'clear' || node.checkedChannels !== node.channels)
+    const reviews = findings.filter(({ finding }) => finding.level === 'review')
+    const loss = counts.possibleLoss > 0 || findings.some(({ finding }) => finding.reason === 'mismatch')
+    const risk = counts.paidAtRisk > 0 || findings.some(({ finding }) =>
+      finding.level === 'danger' || finding.level === 'warning' || finding.reason === 'paidUnverified')
+    const archiveFailed = env.ARCHIVE_OUTCOME === 'failure' || env.UPLOAD_OUTCOME === 'failure'
+    const completed = (code === '0' && outcome === 'success') ||
+      (verdict === 'review' && code === '4' && outcome === 'failure')
+    const consistent = !archiveFailed && status === 'complete' && completed &&
+      counts.failedNodes === 0 && counts.incompleteNodes === 0 && counts.findings === findings.length &&
+      counts.checkedChannels === report.onchain.selectedChannels && report.nodeErrors.length === 0 &&
+      report.peerErrors.length === 0 && report.onchain.issues.length === 0 &&
+      reviews.length === findings.length && verdict === (reviews.length ? 'review' : 'clear') &&
+      nodes.every(node => node.complete === true && node.checkedChannels === node.channels &&
+        node.verdict === (node.findingCount ? 'review' : 'clear'))
+    const level: NoticeLevel = loss ? 'loss' : risk ? 'risk' : !consistent ? 'error' : reviews.length ? 'review' : 'clear'
     const summary = status === 'failed' ? [`全部 ${counts.nodes} 个节点读取失败，无法判断 TLC 风险。`] : [
       `节点 ${counts.nodes - counts.failedNodes}/${counts.nodes} 可读取 · 链上已核对 ${counts.checkedChannels} 条通道 · 未结 TLC ${counts.openTlcs}/${counts.tlcs}`,
       `Payment Hash ${counts.payments} 笔 · 已付未收风险 ${counts.paidAtRisk} 笔 · 疑似亏损 ${counts.possibleLoss} 笔`,
     ]
-    if (!alert) {
+    if (Number.isSafeInteger(counts.awaitingHtlcs) && counts.awaitingHtlcs > 0) {
+      summary.push(`强关通道中有 ${counts.awaitingHtlcs} 条正在等待未到期 HTLC 结算。`)
+    }
+    if (archiveFailed) summary.unshift('加密巡检记录保存失败，请检查工作流。')
+    if (level === 'clear') {
       summary.push(nodes.slice(0, 10).map((n, i) => nodeLabel(n.node, i)).join(' · ') + (nodes.length > 10 ? ' …' : ''))
-      return notice(false, summary.join('\n'), link)
+      return notice(level, summary.join('\n'), link)
     }
     if (status === 'partial') summary.unshift(`数据不完整，${counts.incompleteNodes} 个节点未能完成巡检。以下仅统计可见记录。`)
-    else if (status === 'complete' && !findings.length) summary.unshift('巡检结果与执行状态不一致，请核查运行记录。')
+    else if (level === 'error' && !archiveFailed && status === 'complete') summary.unshift('巡检结果与执行状态不一致，请核查运行记录。')
     findings.sort((a, b) => severity[a.finding.level] - severity[b.finding.level] ||
       Number(b.finding.reason === 'mismatch') - Number(a.finding.reason === 'mismatch'))
-    let remaining = findings.length
+    const compact = new Map<string, { count: number; hashes: Set<string> }>()
+    const details: { line: string; count: number }[] = []
     for (const { node, index, finding } of findings) {
-      const level = t.inspection.verdict[finding.level]
+      const label = t.inspection.verdict[finding.level]
       const reason = labels[finding.reason]
-      if (typeof level !== 'string' || typeof reason !== 'string') throw new Error('Unknown inspection finding')
-      const line = `• **${level}** ${nodeLabel(node.node, index)} · ${reason}` +
+      if (typeof label !== 'string' || typeof reason !== 'string') throw new Error('Unknown inspection finding')
+      if (finding.level === 'review') {
+        const title = `${nodeLabel(node.node, index)} · ${reason}`
+        const group = compact.get(title) ?? { count: 0, hashes: new Set<string>() }
+        const hash = channelId(finding.paymentHash) ?? channelId(finding.channelId)
+        if (hash) group.hashes.add(hash)
+        group.count++
+        compact.set(title, group)
+        continue
+      }
+      const line = `• **${label}** ${nodeLabel(node.node, index)} · ${reason}` +
         rpcFailure(report, node.node, finding) + reference(finding)
-      if (notice(true, [...summary, line].join('\n'), link).content.length > maxLength - 80) break
-      summary.push(line)
-      remaining--
+      details.push({ line, count: 1 })
     }
-    if (remaining) summary.push(`另有 ${remaining} 项未显示，请运行 \`./fiber-monitor check --pretty\` 复查。`)
-    return notice(true, summary.join('\n'), link)
+    if (reviews.length) summary.push(`待核实 ${reviews.length} 项，涉及 ${new Set(reviews.map(r => r.finding.paymentHash).filter(Boolean)).size} 个 Payment Hash`)
+    for (const [title, group] of compact) {
+      const hashes = [...group.hashes]
+      const refs = hashes.slice(0, 8).join('、') + (hashes.length > 8 ? ` 等 ${hashes.length} 个` : '')
+      details.push({ line: `• ${title} × ${group.count}` + (refs ? '\n' + refs : ''), count: group.count })
+    }
+    let remaining = findings.length
+    for (const { line, count } of details) {
+      if (notice(level, [...summary, line].join('\n'), link).content.length > maxLength - 80) break
+      summary.push(line)
+      remaining -= count
+    }
+    if (remaining) summary.push(`另有 ${remaining} 项未显示，请查看本次巡检记录。`)
+    return notice(level, summary.join('\n'), link)
   } catch {
-    return notice(true, '巡检失败或报告无效，无法确认节点状态。请检查运行记录。', link)
+    return notice('error', '巡检失败或报告无效，无法确认节点状态。请检查运行记录。', link)
   }
 }
 
@@ -149,7 +192,7 @@ async function main() {
   const notification = await buildNotification(raw, process.env)
   await sendDiscord(webhook, notification)
   if (notification.alert && process.env.CHECK_OUTCOME === 'success') process.exitCode = 1
-  console.log(notification.alert ? '已发送 Discord 异常提醒。' : '已发送 Discord 正常摘要。')
+  console.log(notification.alert ? '已发送 Discord 异常提醒。' : '已发送 Discord 巡检摘要。')
 }
 
 if (import.meta.main) {

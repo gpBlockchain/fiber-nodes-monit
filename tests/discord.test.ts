@@ -46,8 +46,8 @@ test('Discord confirms a complete and clear inspection without mentioning anyone
   assert.doesNotMatch(payload.content, /@|private.example|mock-token/)
 })
 
-test('Discord mentions exactly the requested user for all abnormal inspection outcomes', async () => {
-  for (const verdict of ['danger', 'warning', 'review', 'incomplete']) {
+test('Discord mentions exactly the requested user for risks and incomplete inspections', async () => {
+  for (const verdict of ['danger', 'warning', 'incomplete']) {
     const data = report()
     data.verdict = verdict
     const finding = { level: verdict, reason: 'peerDisconnected', paymentHash: '@everyone', channelId: '<@123>' }
@@ -146,5 +146,55 @@ test('Discord retries a short rate limit once and fails on rejection or an unsaf
   for (const url of ['http://discord.com/api/webhooks/123/x', 'https://discord.com.invalid/api/webhooks/123/x',
     'https://discord.com/other', 'https://user:pass@discord.com/api/webhooks/123/x']) {
     await assert.rejects(sendDiscord(url, notification, async () => assert.fail('unexpected request')), /Invalid Discord/)
+  }
+})
+
+test('review-only CI groups findings by relay and reason without pinging or declaring the node clear', async () => {
+  const data = report()
+  const findings = ['ab','cd','ab'].map(prefix => ({
+    level: 'review', reason: 'unmatched', paymentHash: '0x' + prefix.repeat(32),
+  }))
+  const review = {
+    ...data, verdict: 'review', counts: { ...data.counts, findings: 3, awaitingHtlcs: 1 },
+    nodes: [{ ...data.nodes[0], verdict: 'review', findingCount: 3, findings }],
+  }
+  const notification = await buildNotification(JSON.stringify(review), success)
+  assert.equal((await buildNotification(JSON.stringify(review), failure)).alert, false)
+  const payload = await capture(notification)
+  assert.equal(notification.alert, false)
+  assert.deepEqual(payload.allowed_mentions, { parse: [] })
+  assert.match(payload.content, /🟡.*待核实/)
+  assert.match(payload.content, /等待未到期 HTLC/)
+  assert.match(payload.content, /转发未匹配 × 3/)
+  assert.match(payload.content, /涉及 2 个 Payment Hash/)
+  assert.doesNotMatch(payload.content, /正常|@/)
+  for (const bad of [
+    { ...review, counts: { ...review.counts, findings: 1 } },
+    { ...review, counts: { ...review.counts, paidAtRisk: 1 } },
+    { ...review, status: 'partial' },
+    { ...review, nodes: [{ ...review.nodes[0], complete: false }] },
+  ]) {
+    assert.equal((await buildNotification(JSON.stringify(bad), success)).alert, true)
+  }
+  for (const step of ['ARCHIVE_OUTCOME','UPLOAD_OUTCOME']) {
+    const failed = await buildNotification(JSON.stringify(review), { ...success, [step]: 'failure' })
+    assert.ok(failed.alert && failed.content.includes(ping))
+    assert.match(failed.content, /保存失败/)
+  }
+})
+
+test('a suspected loss takes priority over an incomplete scan and ordinary funding risks', async () => {
+  for (const reason of ['mismatch', 'paidUnverified']) {
+    const data = report()
+    const raw = JSON.stringify({
+      ...data, status: 'partial', verdict: 'danger',
+      counts: { ...data.counts, findings: 2, paidAtRisk: 1, incompleteNodes: 1 },
+      nodes: [{ ...data.nodes[0], verdict: 'danger', complete: false, findingCount: 2,
+        findings: [{ level: 'incomplete', reason: 'nodeFailed' }, { level: 'danger', reason }] }],
+    })
+    const notification = await buildNotification(raw, { ...failure, CHECK_EXIT_CODE: '3' })
+    assert.equal(notification.content.startsWith(reason === 'mismatch' ? '🔴' : '🟠'), true)
+    assert.ok(notification.alert && notification.content.includes(ping))
+    assert.match(notification.content, /数据不完整/)
   }
 })

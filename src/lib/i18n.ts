@@ -250,6 +250,7 @@ const zh = {
     claim: '可领取', copied: '已复制', possibleLoss: '疑似亏损', verifyIncome: '核对上游收款',
     verdict: {
       mismatch: '下游已领，上游已退回', paidUnverified: '下游已领，上游收款待核实', upstreamRefund: '上游已退回，下游待核实',
+      nextHopRefund: '上游和下一跳均已退款，中间通道收付待核实',
       bothClaimed: '两端均已领取', bothRefunded: '两端均已退回', outboundRefund: '出站已退回本方',
       received: '本方已收，下游待核实', pending: '转发中', unverified: '收付结果待核实', outboundRemoved: '出站已移除，入站未结',
       unmatched: '转发未匹配', inboundOnly: '仅见入站', outboundOnly: '仅见出站', unknown: '方向未知',
@@ -398,6 +399,7 @@ const zh = {
     commitmentMissing: 'commitment 交易丢失',
     awaitingDelay: '等待 delay 到期',
     awaitingSettlement: '结算中',
+    awaitingHtlcs: '等待未到期 HTLC 结算',
     ownBalanceUnclaimed: '本方余额超时未领取',
     peerBalanceUnclaimed: '仅对方余额超时未领取',
     settlementNotStarted: '超时仍未开始结算',
@@ -660,6 +662,7 @@ const en: typeof zh = {
     claim: 'Claimable', copied: 'Copied', possibleLoss: 'Possible loss', verifyIncome: 'Verify upstream receipt',
     verdict: {
       mismatch: 'Paid out, upstream refunded', paidUnverified: 'Paid out, verify receipt', upstreamRefund: 'Upstream refunded, verify payout',
+      nextHopRefund: 'Upstream and next hop refunded, verify intermediate transfer',
       bothClaimed: 'Both sides claimed', bothRefunded: 'Both sides refunded', outboundRefund: 'Outbound refunded to us',
       received: 'Received, verify payout', pending: 'Forwarding', unverified: 'Verify outcome', outboundRemoved: 'Outbound removed, inbound open',
       unmatched: 'Unmatched forward', inboundOnly: 'Inbound only', outboundOnly: 'Outbound only', unknown: 'Unknown direction',
@@ -808,6 +811,7 @@ const en: typeof zh = {
     commitmentMissing: 'Commitment tx missing',
     awaitingDelay: 'Waiting for the delay',
     awaitingSettlement: 'Settling',
+    awaitingHtlcs: 'Waiting for unexpired HTLCs',
     ownBalanceUnclaimed: 'Own balance unclaimed past grace',
     peerBalanceUnclaimed: 'Only peer balance unclaimed past grace',
     settlementNotStarted: 'Settlement not started past grace',

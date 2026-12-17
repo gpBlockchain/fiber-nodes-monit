@@ -1,7 +1,7 @@
 import type { CommitmentSettlementReport } from './ckb'
 import {
   checkKeyOf, isAttention, isForceClosePhase, settlementOutcome,
-  type ForceCloseResult, type OnchainCheck, type PaymentVerdict, type TlcMonitorData,
+  type ForceCloseResult, type OnchainCheck, type PaymentRoute, type PaymentVerdict, type TlcMonitorData,
   type TlcMonitorScan, type TlcReason, type TlcRow,
 } from './tlcMonitor'
 
@@ -32,6 +32,7 @@ export type InspectionFinding = {
   upstreamChannelId?: string
   downstreamChannelId?: string
   forceClose?: boolean
+  nextHopRefund?: PaymentRoute['nextHopRefund']
 }
 
 type NodeInspection = {
@@ -99,7 +100,7 @@ export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, On
     if (c.phase === 'other') flag(c.nodeId, { level: 'incomplete', reason: 'channelDataMissing', channelId })
   }
 
-  for (const { channel, assessment } of data.forceCloseRows) {
+  for (const { channel, assessment, check } of data.forceCloseRows) {
     const { ownSeverity, result, notes } = assessment
     if (isAttention(ownSeverity) && !['checkFailed', 'fundingUnknown', 'untraceable'].includes(result)) {
       flag(channel.nodeId, {
@@ -109,7 +110,12 @@ export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, On
       })
     }
     if (assessment.pendingHtlcs > (locked.get(channel) ?? 0)) {
-      flag(channel.nodeId, { level: 'review', reason: 'unmatchedHtlc', channelId: channel.channelId, forceClose: true })
+      const overdue = assessment.claimableAt != null && assessment.claimableAt < scan.scannedAt &&
+        check?.report?.remaining?.htlcs.some(h => h.expiryMs < scan.scannedAt &&
+          (channel.initiator == null || h.offered === (channel.initiator === 'remote')))
+      flag(channel.nodeId, {
+        level: overdue ? 'warning' : 'review', reason: 'unmatchedHtlc', channelId: channel.channelId, forceClose: true,
+      })
     }
   }
 
@@ -150,6 +156,8 @@ export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, On
       }
       if (outcome === 'mismatch' || outcome === 'paidUnverified' || outcome === 'upstreamRefund') {
         flag(id, { ...ref, level: route.severity === 'danger' ? 'danger' : 'warning', reason: outcome })
+      } else if (outcome === 'nextHopRefund') {
+        flag(id, { ...ref, level: 'review', reason: outcome, nextHopRefund: route.nextHopRefund })
       } else if (outcome === 'unverified' || outcome === 'outboundRemoved' ||
         (outcome === 'unmatched' && settlementOutcome(first) !== 'refundedToUs')) {
         flag(id, { ...ref, level: 'review', reason: outcome })

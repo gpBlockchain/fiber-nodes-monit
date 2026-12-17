@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { openReport, sealReport } from '../cli/history'
 import { once } from 'node:events'
 import { fileURLToPath } from 'node:url'
 import test, { type TestContext } from 'node:test'
@@ -282,8 +286,14 @@ test('check distinguishes a missing TLC from loss and a missing channel from a c
   assert.equal(review.result.nodes[0].findings[0].upstreamChannelId, hash(1))
   assert.equal(review.result.nodes[0].findings[0].downstreamChannelId, hash(2))
   assert.equal(review.result.counts.paidAtRisk, 0)
+  const quiet = await invoke([...args, '--fail-on', 'warning'])
+  assert.equal(quiet.code, 0)
+  assert.equal(quiet.result.verdict, 'review')
+  const notice = await buildNotification(JSON.stringify(quiet.result), { CHECK_EXIT_CODE: '0', CHECK_OUTCOME: 'success' })
+  assert.equal(notice.alert, false)
+  assert.match(notice.content, /待核实/)
   snapshot.channels.pop()
-  const missing = await invoke(args)
+  const missing = await invoke([...args, '--fail-on', 'warning'])
   assert.equal(missing.code, 3)
   assert.equal(missing.result.verdict, 'incomplete')
   assert.equal(missing.result.nodes[0].findings[0].reason, 'channelMissing')
@@ -297,12 +307,45 @@ test('check flags expiry order and native amount shortfalls without counting a p
   down.pending_tlcs[0].amount = '0x20000000000001'
   down.enabled = false
   const { url } = await mockRpc(t, snapshot)
-  const { code, result } = await invoke(['check', '--node', url, '--ckb-rpc', url + '/ckb'])
+  const { code, result } = await invoke(['check', '--fail-on', 'warning', '--node', url, '--ckb-rpc', url + '/ckb'])
   assert.equal(code, 4)
   assert.equal(result.verdict, 'warning')
   assert.equal(result.counts.possibleLoss, 0)
   assert.deepEqual(result.nodes[0].findings.map((f: { reason: string }) => f.reason),
     ['expiryOrder', 'amountShortfall', 'channelDisabled'])
+})
+
+test('encrypted evidence survives TLC removal, can be queried offline and rejects tampering', async t => {
+  const { url } = await mockRpc(t)
+  const { code, result } = await invoke(['check', '--fail-on', 'warning', '--evidence', '--node', url, '--ckb-rpc', url + '/ckb'])
+  assert.equal(code, 4)
+  assert.equal(result.payments[0].routes[0].verdict, 'mismatch')
+  const key = '37'.repeat(32)
+  const raw = JSON.stringify(result)
+  const encrypted = sealReport(raw, key)
+  assert.ok(!encrypted.includes(paymentHash))
+  assert.notDeepEqual(encrypted, sealReport(raw, key))
+  assert.deepEqual(openReport(encrypted, key), result)
+  assert.throws(() => sealReport(raw, ''))
+  assert.throws(() => sealReport('{}', key))
+  assert.throws(() => openReport(encrypted, '45'.repeat(32)))
+  const dir = await mkdtemp(join(tmpdir(), 'fiber-archive-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const file = join(dir, 'fiber-check-100-1.enc')
+  await writeFile(file, encrypted)
+  const later = { ...result, scannedAtMs: result.scannedAtMs + 1234, payments: [], forceCloses: [], nodes: [] }
+  await writeFile(join(dir, 'fiber-check-101-1.enc'), sealReport(JSON.stringify(later), key))
+  const history = await invoke(['history', dir, '--hash', paymentHash], '', { FIBER_HISTORY_KEY: key })
+  assert.equal(history.code, 0)
+  assert.deepEqual(history.result.snapshots.map((s: {found:boolean}) => s.found), [true, false])
+  assert.equal(history.result.snapshots[0].findings[0].reason, 'mismatch')
+  assert.equal(history.result.snapshots[0].payment.routes[0].outbound.onchain.settlementTxHash, hash(32))
+  assert.equal(history.result.snapshots[0].forceCloses.length, 2)
+  encrypted[encrypted.length - 1] ^= 1
+  await writeFile(file, encrypted)
+  const rejected = await invoke(['history', file], '', { FIBER_HISTORY_KEY: key })
+  assert.equal(rejected.code, 2)
+  assert.doesNotMatch(JSON.stringify(rejected.result), new RegExp(key + '|' + paymentHash))
 })
 
 test('check retains confirmed danger when another node fails and respects summary mode', async t => {

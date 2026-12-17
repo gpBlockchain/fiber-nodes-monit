@@ -140,9 +140,13 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
 
 ### GitHub Actions 与 Discord
 
-[巡检工作流](.github/workflows/fiber-tlc-inspection.yml) 每 4 小时运行一次，也可手动触发。[配置方法](README.md#github-actions-巡检与-discord-通知)中列出节点与 Webhook 的 Secret 名称。安装依赖时不注入这些值。巡检步骤只接收节点和 CKB 配置，保留 `check` 的退出码，将 JSON 写到 `RUNNER_TEMP` 下的私有临时文件。工作流不上传原始报告。
+[巡检工作流](.github/workflows/fiber-tlc-inspection.yml) 每 4 小时运行一次，也可手动触发。[配置方法](README.md#github-actions-巡检与-discord-通知)中列出各个 Secret 名称。安装依赖时不注入这些值。巡检步骤只接收节点和 CKB 配置，运行 `check --fail-on warning --evidence`，将 JSON 写到 `RUNNER_TEMP` 下的私有临时文件。
 
-通知步骤使用 `!cancelled()`，巡检返回非零退出码后仍执行。Node.js 24 直接运行 `cli/discord.ts`，读取并删除报告。只有退出码为 0、报告完整且没有风险或缺失项才发送正常消息。巡检失败会让作业保持失败状态，通知失败本身也会导致作业失败。
+归档步骤仅接收独立的 32 字节密钥，使用 gzip 和 AES-256-GCM 加密每次快照。文件依次包含版本头、随机 12 字节 nonce、16 字节认证标签和密文。仅上传本次加密文件，保留 30 天。离线 `history` 命令在认证通过后才解压。历史快照不参与当次风险降级。
+
+通知步骤使用 `!cancelled()`，巡检返回非零退出码后仍执行。Node.js 24 直接运行 `cli/discord.ts`，读取并删除原始报告。完整且仅待核实时按节点与原因汇总，不提醒用户。收付不一致优先展示，资金风险、巡检不完整、执行或归档异常均提醒指定用户。
+
+跨节点关联仅适用于上游已退款的转发。相邻节点须互认公钥，共享同一链、funding outpoint、通道 ID，且双方已移除的 TLC 的 ID、完整支付哈希、金额、资产和到期时间一致。仅在下一跳有唯一配对的出站超时退款凭据时，标为 `nextHopRefund` 并保留中间通道待核实状态。过期或冲突证据不能降级。强关结算时，双方余额仍在且存在未到期 HTLC 时显示 `awaitingHtlcs`，已到期出站风险和通道状态冲突独立检查。
 
 消息使用网页的中文判定文本。发送前过滤节点名、校验哈希和通道 ID，只引用允许的 RPC 错误类别。[Discord Webhook](https://docs.discord.com/developers/resources/webhook#execute-webhook) 使用 `wait=true` 等待确认，正常摘要禁用所有提醒，异常时通过 [allowed_mentions](https://docs.discord.com/developers/resources/message#allowed-mentions-object) 只允许目标用户。遇到 HTTP 429 且服务端要求等待不超过 30 秒时重试一次。
 

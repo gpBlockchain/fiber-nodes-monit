@@ -57,6 +57,7 @@ function payment(group: PaymentGroup) {
     routes: group.routes.map(route => ({
       node: route.first.channel.nodeName, chainHash: route.first.channel.chainHash,
       severity: route.severity, verdict: route.verdict, expiryDeltaMs: route.expiryDeltaMs,
+      nextHopRefund: route.nextHopRefund,
       upstreamChannel: routeChannel(route.upstreamChannel), downstreamChannel: routeChannel(route.downstreamChannel),
       inbound: leg(route.inbound), outbound: leg(route.outbound),
       unknown: route.first.tlc.direction === 'unknown' ? leg(route.first) : undefined,
@@ -124,7 +125,8 @@ export async function run(options: Options) {
   }
   if (options.command === 'check') {
     const inspection = inspectTlcSafety(scan, checks, data)
-    return result(options, scan.scannedAt, failed.length, !inspection.complete, inspection.verdict !== 'clear', {
+    const alert = inspection.verdict !== 'clear' && !(inspection.verdict === 'review' && options.failOn === 'warning')
+    return result(options, scan.scannedAt, failed.length, !inspection.complete, alert, {
       assessedAtMs, windowMinutes: options.windowMinutes, verdict: inspection.verdict,
       counts: {
         nodes: counts.nodes, failedNodes: counts.failedNodes,
@@ -133,10 +135,13 @@ export async function run(options: Options) {
         payments: counts.payments, paidAtRisk: counts.paidAtRisk, possibleLoss: counts.possibleLoss,
         tlcs: data.tlcRows.length, openTlcs: data.counts.tlcOpen,
         checkedChannels: inspection.checkedChannels, unclaimedShannons: counts.unclaimedShannons,
+        awaitingHtlcs: data.forceCloseRows.filter(row => row.assessment.result === 'awaitingHtlcs').length,
       },
       nodes: inspection.nodes.map(n => ({
         ...n, findingCount: n.findings.length, findings: options.summary ? undefined : n.findings,
       })),
+      payments: options.evidence ? groups.map(payment) : undefined,
+      forceCloses: options.evidence ? data.forceCloseRows.map(forceClose) : undefined,
       onchain: coverage, nodeErrors: failed.map(n => ({ node: n.nodeName, error: n.error })), peerErrors,
     })
   }

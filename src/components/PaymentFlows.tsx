@@ -265,6 +265,7 @@ function RouteView({ route, expanded, onTrace }: SideProps & { route: PaymentRou
           <b title={channel.nodeName}>{channel.nodeName}</b>
         </div>
         <strong className="flowVerdict">{t.flow.verdict[verdict]}</strong>
+        {route.nextHopRefund && <span>{route.nextHopRefund.node} · {t.flow.tx} <FlowHash value={route.nextHopRefund.txHash} /></span>}
         {atRisk && outbound && <b className="flowPaid">{t.flow.atRisk} {formatChannelAmount(outbound.tlc.amount, outbound.channel.isUdt)}</b>}
         {expiryDeltaMs != null && <span title={t.flow.deltaHint}>{t.flow.delta} {delta}</span>}
         {expanded && channel.chainHash && <span title={channel.chainHash}>{network === 'custom' ? shorten(channel.chainHash) : network}</span>}

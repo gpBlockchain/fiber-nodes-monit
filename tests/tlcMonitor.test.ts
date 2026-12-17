@@ -62,6 +62,11 @@ test('inspection catches untracked HTLCs and incomplete or stale traces without 
   assert.equal(review.verdict, 'review')
   assert.equal(review.nodes[0].findings[0].reason, 'unmatchedHtlc')
   assert.equal(review.nodes[0].findings[0].forceClose, true)
+  const overdue = structuredClone(report)
+  overdue.commitmentTimestamp = now - 10000
+  overdue.remaining!.htlcs[0].offered = false
+  overdue.remaining!.htlcs[0].expiryMs = now - 1
+  assert.equal(inspect(check(overdue)).verdict, 'warning')
   for (const value of [
     check({...report, delayMs: null}), check({...report, commitmentTimestamp: null}),
     check({...report, truncated: true}), {...check(report), checkedAt: now - 1},
@@ -515,4 +520,91 @@ test('unrelated risks for the same hash count once, without losing a single TLC'
   assert.equal(counts.attention, 1)
   assert.equal(payments[0].routes.length, 2)
   assert.ok(payments[0].routes.every(route => !route.inbound))
+})
+
+test('a future HTLC defers the balance warning while independent expiry and settlement checks stay active', () => {
+  const channel = nodeChannel(closed('UNCOOPERATIVE_REMOTE'))
+  const report = reportAfterClaim('0xFE')
+  const htlc = { index: 0, offered: false, paymentHash: fundingHash, amount: '1234', expiryMs: now + 5000 }
+  report.remaining = { localAmount: '12345', remoteAmount: '23000', htlcs: [htlc] }
+  const before = assessForceClose(channel, check(report), [], now)
+  assert.equal(before.result, 'awaitingHtlcs')
+  assert.equal(before.lastHtlcExpiryMs, htlc.expiryMs)
+  assert.equal(before.ownSeverity, 'info')
+  const expired = assessTlc(channel, { ...nodeChannel('ChannelReady', [pending({Outbound:'Committed'}, -windowMs * 2)]).tlcs[0] },
+    null, now, windowMs)
+  assert.equal(assessForceClose(channel, check(report), [expired], now).severity, 'danger')
+  assert.equal(assessForceClose(channel, check(report), [], now + 5001).result, 'ownBalanceUnclaimed')
+  report.remaining.remoteAmount = '0'
+  assert.equal(assessForceClose(channel, check(report), [], now).result, 'ownBalanceUnclaimed')
+  channel.phase = 'settled'
+  report.remaining.remoteAmount = '12345'
+  assert.equal(assessForceClose(channel, check(report), [], now).ownSeverity, 'warning')
+})
+
+function twoRelays() {
+  const p = settledForward('htlcTimeout', 'htlcTimeout')
+  const first = p.inbound
+  const end = p.outbound
+  const sharedFunding = '0x' + '78'.repeat(32)
+  const mid = (tag: 'Inbound'|'Outbound', node: string, target: typeof first, peer: string) => {
+    const channel = nodeChannel('ChannelReady', [{
+      ...pending({ [tag]: 'RemoveAckConfirmed' }, -windowMs - 400), id: '0x04', payment_hash: first.tlcs[0].paymentHash,
+      amount:'0x49444', forwarding_channel_id: target.channelId, forwarding_tlc_id: target.tlcs[0].id,
+    }], node, 'shared', sharedFunding)
+    channel.peer = peer
+    channel.peerField = 'pubkey'
+    channel.peerConnected = true
+    channel.enabled = true
+    target.tlcs[0].forwardingChannelId = channel.channelId
+    target.tlcs[0].forwardingTlcId = '4'
+    return channel
+  }
+  end.nodeId = end.nodeName = 'next'
+  const out = mid('Outbound', 'observer', first, '0x02bb')
+  const incoming = mid('Inbound', 'next', end, '02aa')
+  const channels = [first, out, incoming, end]
+  const nodes = ['observer','next'].map((nodeId,i) => ({
+    nodeId, nodeName: nodeId, ok: true, error:null, channelCount: 2, chainHash: 'chain', pubkey: i ? '02bb' : '02aa',
+  }))
+  const checks = { ...p.checks, [checkKeyOf(out)!]:check({...p.upstream,status:'fundingLive',steps:[]}) }
+  const scan = { scannedAt: now, channels, nodes }
+  function read() {
+    const data = buildTlcMonitorData(scan, checks, now, windowMs)
+    return { data, inspection: inspectTlcSafety(scan,checks,data),
+      route: data.payments[0].routes.find(route=>route.first.channel===first)! }
+  }
+  return { read, channels, out, incoming, end, checks, nodes }
+}
+
+test('an exact shared transfer with a downstream timeout is a review, never a local refund receipt', () => {
+  const { read } = twoRelays()
+  const { data, inspection, route } = read()
+  assert.equal(route.verdict, 'nextHopRefund')
+  assert.equal(route.severity, 'info')
+  assert.equal(data.payments[0].severity, 'info')
+  assert.equal(route.outbound?.assessment.settledTxHash, null)
+  assert.equal(inspection.verdict, 'review')
+  assert.deepEqual(inspection.nodes[0].findings[0].nextHopRefund,
+    { node: 'next', channelId: 'down', txHash: 'outbound-receipt' })
+})
+
+test('a shared hash cannot suppress a warning for a different, stale, active or ambiguous transfer', () => {
+  for (const change of [
+    (p: ReturnType<typeof twoRelays>) => { p.incoming.tlcs[0].amount = '0x99' },
+    (p: ReturnType<typeof twoRelays>) => { p.incoming.tlcs[0].expiryMs!++ },
+    (p: ReturnType<typeof twoRelays>) => { p.incoming.tlcs[0].id = '5' },
+    (p: ReturnType<typeof twoRelays>) => { p.out.tlcs[0].progress = 'active' },
+    (p: ReturnType<typeof twoRelays>) => { p.incoming.peer = '02cc' },
+    (p: ReturnType<typeof twoRelays>) => { p.incoming.chainHash = 'other' },
+    (p: ReturnType<typeof twoRelays>) => { p.incoming.outpoint!.index++ },
+    (p: ReturnType<typeof twoRelays>) => { p.incoming.channelId = 'other' },
+    (p: ReturnType<typeof twoRelays>) => { p.channels.push(structuredClone(p.incoming)) },
+    (p: ReturnType<typeof twoRelays>) => { p.checks[checkKeyOf(p.end)!].checkedAt-- },
+    (p: ReturnType<typeof twoRelays>) => { p.checks[checkKeyOf(p.end)!].report!.steps[0].unlocks[0].kind = 'htlcPreimage' },
+  ]) {
+    const p = twoRelays()
+    change(p)
+    assert.equal(p.read().route.verdict, 'upstreamRefund', change.toString())
+  }
 })
