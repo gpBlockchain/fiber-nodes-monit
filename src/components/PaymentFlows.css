@@ -1,0 +1,500 @@
+.monitorShell .titleBlock {
+  flex: none;
+}
+
+.monitorShell .mainActions {
+  min-width: 0;
+}
+
+.monitorShell .mainActions .btn,
+.flowMonitor .btn {
+  padding: 8px 11px;
+  border-radius: 10px;
+  font-size: 12px;
+  box-shadow: none;
+}
+
+.monitorShell .mainActions .btn:not(.btnGhost),
+.flowControls .btn:not(.btnGhost) {
+  color: var(--accent);
+  border-color: rgba(124, 255, 214, .45);
+  background: rgba(124, 255, 214, .09);
+}
+
+.flowMonitor {
+  container-type: inline-size;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.flowMonitor .btn:disabled {
+  opacity: .5;
+  cursor: default;
+}
+
+.flowMonitor .input {
+  border-radius: 8px;
+  font-family: inherit;
+}
+
+.flowMonitor .cardHeader {
+  flex-wrap: wrap;
+}
+
+.flowControls .cardBody,
+.flowBoard {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.flowControls .cardBody {
+  padding-block: 12px;
+  gap: 8px;
+}
+
+.flowControlsRow,
+.flowPanels,
+.flowToolbar,
+.flowFilters,
+.flowPayment header,
+.flowActions,
+.flowSide,
+.flowChannel,
+.flowAmount,
+.flowHash,
+.flowEmpty {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.flowControlsRow {
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.flowControlsRow label {
+  min-width: 0;
+}
+
+.flowScanTime {
+  display: grid;
+  gap: 6px;
+  align-self: center;
+  margin-right: 6px;
+}
+
+.flowScanTime span,
+.flowRules,
+.flowEmpty,
+.flowCount,
+.flowGap,
+.flowSide,
+.flowEvidence {
+  color: var(--muted);
+}
+
+.flowRules {
+  font-size: 11px;
+  line-height: 1.65;
+}
+
+.flowRules summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.flowRules div {
+  max-width: 100ch;
+  margin-top: 6px;
+}
+
+.flowPanels {
+  border-bottom: 1px solid var(--line2);
+}
+
+.flowPanels button,
+.flowFilters button,
+.flowHash {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 0;
+  font-size: inherit;
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+}
+
+.flowPanels button {
+  padding: 9px 12px 11px;
+  font-weight: 600;
+  font-size: 14px;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+
+.flowPanels button[aria-pressed=true] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.flowPanels b {
+  font-size: 12px;
+  border-radius: 6px;
+  background: rgba(181, 213, 255, .08);
+  padding: 1px 6px;
+}
+
+.flowUnclaimed {
+  color: var(--warn);
+  margin-left: auto;
+  padding-bottom: 6px;
+}
+
+.flowToolbar {
+  justify-content: space-between;
+}
+
+.flowToolbar .input {
+  flex: 1 1 190px;
+  max-width: 330px;
+  padding: 9px 12px;
+  font-size: inherit;
+}
+
+.flowFilters {
+  gap: 4px;
+}
+
+.flowFilters button {
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+}
+
+.flowFilters button:hover,
+.flowPanels button:hover,
+.flowHash:hover {
+  color: var(--accent);
+}
+
+.flowFilters button[aria-pressed=true] {
+  color: var(--ink);
+  background: rgba(176, 206, 255, .1);
+  border-color: var(--line2);
+}
+
+.flowFilters [data-filter=risk] b {
+  color: #ff8299;
+}
+
+.flowFilters [data-filter=attention] b {
+  color: var(--warn);
+}
+
+.flowEmpty {
+  justify-content: center;
+  min-height: 150px;
+  background: var(--card);
+  border: 1px dashed var(--line2);
+  border-radius: 14px;
+}
+
+.flowPayment {
+  overflow: hidden;
+  border: 1px solid var(--line2);
+  background: #0c1220;
+  border-radius: 14px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .16);
+  overflow-wrap: anywhere;
+}
+
+.flowMonitor [data-level=ok] { --level: var(--accent); }
+.flowMonitor [data-level=info] { --level: #a4c6f9; }
+.flowMonitor [data-level=warning] { --level: var(--warn); }
+.flowMonitor [data-level=danger] { --level: #ff8096; }
+
+.flowPayment:is([data-level=danger],[data-level=warning]) {
+  border-color: color-mix(in srgb, var(--level) 38%, transparent);
+}
+
+.flowPayment header {
+  gap: 12px;
+  padding: 10px 16px;
+  background: linear-gradient(100deg, color-mix(in srgb, var(--level) 7%, transparent), transparent 65%);
+}
+
+.flowLevel {
+  font-weight: 600;
+  color: var(--level);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.flowLevel::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  background: currentColor;
+  border-radius: 50%;
+  box-shadow: 0 0 9px color-mix(in srgb, currentColor 45%, transparent);
+}
+
+.flowHash {
+  padding: 0;
+  color: var(--ink);
+  vertical-align: baseline;
+  overflow-wrap: anywhere;
+}
+
+.flowHash svg,
+.flowHash [role=status] {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.flowPayment header .flowHash {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: .02em;
+}
+
+.flowActions {
+  margin-left: auto;
+}
+
+.flowActions .btn,
+.flowEvidence .btn {
+  padding: 5px 9px;
+  font-size: 11px;
+  border-radius: 7px;
+}
+
+.flowRoute {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(170px, 25%) minmax(0, 1fr);
+  border-top: 1px solid var(--line);
+}
+
+.flowLeg,
+.flowGap,
+.flowRelay {
+  padding: 14px 18px;
+  font-size: 13px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.flowGap,
+.flowReferenced {
+  background: repeating-linear-gradient(-45deg, transparent 0 8px, rgba(170, 198, 255, .025) 8px 9px);
+}
+
+.flowGap {
+  justify-content: center;
+  align-items: center;
+}
+
+.flowRelay {
+  font-size: 11px;
+  color: var(--muted);
+  text-align: center;
+  align-items: center;
+  padding: 14px 10px;
+  border-inline: 1px solid var(--line);
+  background: color-mix(in srgb, var(--level) 4%, transparent);
+}
+
+.flowNode {
+  width: 100%;
+  position: relative;
+  display: grid;
+  gap: 4px;
+  margin-bottom: 3px;
+}
+
+.flowNode b {
+  padding-inline: 18px;
+  color: var(--ink);
+  font-size: 15px;
+}
+
+.flowPaired .flowNode::before,
+.flowPaired .flowNode::after {
+  content: '';
+  position: absolute;
+  top: 23px;
+  width: 30px;
+  height: 11px;
+  background: var(--level);
+  clip-path: polygon(0 45%, 80% 45%, 76% 0, 100% 50%, 76% 100%, 80% 55%, 0 55%);
+}
+
+.flowPaired .flowNode::before { left: -14px; }
+.flowPaired .flowNode::after { right: -14px; }
+
+.flowVerdict {
+  color: var(--level);
+  font-size: 13px;
+}
+
+.flowPaid {
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.flowSide {
+  font-size: 11px;
+}
+
+.flowSide strong {
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.flowChannel {
+  color: var(--muted);
+  font-size: 11px;
+  gap: 4px 8px;
+}
+
+.flowChannel .flowHash {
+  font-size: 12px;
+  color: #c8dcf7;
+}
+
+.flowChannel strong {
+  font-size: 12px;
+  font-weight: 550;
+  color: #b6cced;
+}
+
+.flowChannel [data-phase=offchain],
+.flowConnection[data-online=true] {
+  color: var(--accent);
+}
+
+.flowChannel :is([data-phase=closing],[data-phase=forceClosing],[data-phase=settling],[data-phase=stale],[data-disabled=true]),
+.flowConnection[data-online=false] {
+  color: var(--warn);
+}
+
+.flowMissing {
+  color: var(--muted);
+  line-height: 24px;
+  font-size: 12px;
+  margin: 1px 0 3px;
+}
+
+.flowAmount {
+  gap: 12px;
+  margin: 1px 0 3px;
+}
+
+.flowAmount b {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -.025em;
+}
+
+.flowAmount span,
+.flowReason {
+  font-size: 11px;
+  color: var(--level);
+}
+
+.flowState {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  color: var(--muted);
+}
+
+.flowState > span {
+  flex: none;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(200, 220, 255, .07);
+  color: var(--muted);
+}
+
+.flowState[data-active=true] {
+  color: var(--ink);
+}
+
+.flowState[data-active=true] > span {
+  color: #b3d3ff;
+  background: rgba(120, 172, 255, .14);
+}
+
+.flowProof {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.flowError {
+  color: #ff8096;
+}
+
+.flowEvidence {
+  font-size: 11px;
+  margin-top: 5px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line2);
+  display: grid;
+  gap: 5px;
+  justify-items: start;
+}
+
+@container (max-width: 820px) {
+  .flowLeg { padding-inline: 12px; }
+  .flowPayment header { gap: 8px; padding-inline: 12px; }
+  .flowPayment header .flowHash { font-size: 12px; }
+  .flowToolbar .input { max-width: none; }
+}
+
+@container (max-width: 630px) {
+  .flowRoute { grid-template-columns: minmax(0, 1fr); }
+  .flowPanels { gap: 3px; }
+  .flowPanels button { font-size: 12px; padding: 7px 4px; gap: 4px; }
+  .flowRelay { padding: 10px 12px; border: 0; border-block: 1px solid var(--line); }
+  .flowLeg { padding: 14px; }
+  .flowNode { display: flex; align-items: center; justify-content: center; gap: 8px; }
+  .flowNode b { padding: 0; }
+  .flowPaired .flowNode::before,
+  .flowPaired .flowNode::after { display: none; }
+  .flowPaired .flowNode::before { display: block; position: static; width: 16px; transform: rotate(90deg); }
+  .flowGap { flex-direction: row; flex-wrap: wrap; }
+  .flowScanTime { flex: 1 0 100%; }
+  .flowFilters button { padding: 5px 7px; }
+  .flowPayment header .flowHash { font-size: 11px; }
+  .flowCount { display: none; }
+  .flowActions { margin-left: 0; }
+}
+
+@media (max-width: 980px) {
+  .monitorShell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: max-content max-content;
+    overflow: auto;
+  }
+  .monitorShell .side { padding: 12px; min-width: 0; }
+  .monitorShell .nodeList { max-height: 108px; }
+  .monitorShell .nodeCard { grid-template-columns: 12px minmax(0, 1fr) auto; }
+  .monitorShell .nodeName { overflow-wrap: anywhere; }
+  .monitorShell .main { overflow: visible; min-width: 0; padding: 12px; }
+  .monitorShell .brand { grid-template-columns: 1fr auto; align-items: center; margin-bottom: 10px; }
+  .monitorShell .brandSubtitle { display: none; }
+  .monitorShell .sideActions { grid-template-columns: 1fr 1fr; margin-bottom: 10px; }
+  .monitorShell .topbar { flex-direction: column; align-items: flex-start; }
+  .monitorShell .titleBlock { display: none; }
+}

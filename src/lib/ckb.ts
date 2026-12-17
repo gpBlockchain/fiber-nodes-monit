@@ -52,7 +52,10 @@ export function resolveNetworkConfig(
   return NETWORK_CONFIG[network]
 }
 
-async function callCkbRpc<T>(rpcUrl: string, method: string, params: unknown[]): Promise<T> {
+type CkbEndpoint = string | (<T>(method: string, params: unknown[]) => Promise<T>)
+
+async function callCkbRpc<T>(rpcUrl: CkbEndpoint, method: string, params: unknown[]): Promise<T> {
+  if (typeof rpcUrl === 'function') return rpcUrl<T>(method, params)
   const res = await fetch('/api/rpc', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -93,7 +96,7 @@ async function getTransaction(rpcUrl: string, txHash: string): Promise<CkbTransa
   return callCkbRpc<CkbTransaction | null>(rpcUrl, 'get_transaction', [txHash])
 }
 
-async function getBlockHeader(rpcUrl: string, blockHash: string): Promise<CkbBlockHeader | null> {
+async function getBlockHeader(rpcUrl: CkbEndpoint, blockHash: string): Promise<CkbBlockHeader | null> {
   return callCkbRpc<CkbBlockHeader | null>(rpcUrl, 'get_header', [blockHash])
 }
 
@@ -102,7 +105,7 @@ type CkbIndexerResult = {
 }
 
 async function getTransactions(
-  rpcUrl: string,
+  rpcUrl: CkbEndpoint,
   searchKey: Record<string, unknown>,
   order = 'asc',
   limit = '0xff',
@@ -614,11 +617,11 @@ function commitmentDelayMs(lockArgs: string): number | null {
   return Math.round((Number(epoch.number) + fraction) * EPOCH_DURATION_MS)
 }
 
-async function getTxView(rpcUrl: string, txHash: string): Promise<CkbTxView | null> {
+async function getTxView(rpcUrl: CkbEndpoint, txHash: string): Promise<CkbTxView | null> {
   return callCkbRpc<CkbTxView | null>(rpcUrl, 'get_transaction', [txHash])
 }
 
-async function isCellLive(rpcUrl: string, txHash: string, index: number): Promise<boolean> {
+async function isCellLive(rpcUrl: CkbEndpoint, txHash: string, index: number): Promise<boolean> {
   const res = await callCkbRpc<{ status?: string } | null>(rpcUrl, 'get_live_cell', [
     { tx_hash: txHash, index: `0x${index.toString(16)}` },
     false,
@@ -626,7 +629,7 @@ async function isCellLive(rpcUrl: string, txHash: string, index: number): Promis
   return res?.status === 'live'
 }
 
-async function getBlockTimestamp(rpcUrl: string, blockHash: string | null | undefined): Promise<number | null> {
+async function getBlockTimestamp(rpcUrl: CkbEndpoint, blockHash: string | null | undefined): Promise<number | null> {
   if (!blockHash) return null
   try {
     const header = await getBlockHeader(rpcUrl, blockHash)
@@ -646,7 +649,7 @@ function findSpentInputIndex(view: CkbTxView, txHash: string, index: number): nu
   )
 }
 
-async function findSpendingTx(rpcUrl: string, lock: CkbScript, txHash: string, index: number): Promise<SpendingTx | null> {
+async function findSpendingTx(rpcUrl: CkbEndpoint, lock: CkbScript, txHash: string, index: number): Promise<SpendingTx | null> {
   const res = await getTransactions(rpcUrl, { script: lock, script_type: 'lock', script_search_mode: 'exact' }, 'asc', '0x64')
   const candidates = Array.from(new Set((res?.objects ?? []).filter((o) => o.io_type === 'input').map((o) => o.tx_hash)))
   for (const candidate of candidates) {
@@ -720,7 +723,7 @@ function remainingAfter(step: CommitmentSettlementStep): CommitmentRemaining | n
 }
 
 export async function traceCommitmentSettlement(
-  rpcUrl: string,
+  rpcUrl: CkbEndpoint,
   commitmentCodeHash: string,
   fundingOutPoint: { txHash: string; index: number },
   knownCommitmentTxHash: string | null,

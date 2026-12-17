@@ -3,6 +3,8 @@
 基于 React + TypeScript + Vite 的 Fiber 多节点监控面板，用于同时观察多个 Fiber 节点的 JSON-RPC
 状态。通过本地 Node.js 代理统一转发到各个节点的 RPC 接口，并展示关键指标与拓扑信息。
 
+命令行巡检可直接使用 [Agent 只读 CLI](#agent-只读-cli)。
+
 ## 功能概览
 
 - 界面语言：左侧边栏可切换**中文 / English**，偏好保存在浏览器 `localStorage`（键名 `fiber-nodes-monits:lang`）。
@@ -29,15 +31,19 @@
   - 输入 Channel Outpoint（_tx_hash:index_ 形式或片段），对所有节点执行 `list_channels`（`include_closed: true`）并匹配 `channel_outpoint`（**支持部分匹配**）
   - 并发与进度条行为与 Payment Hash 扫描一致（默认并发 10）
 - TLC 监控视图（🛡 TLC 监控）：
-  - 对所有节点并发（默认 10）调用 `node_info` + `list_channels`（`include_closed: true`），找出仍有 `pending_tlcs` 的 channel，以及处于强制关闭阶段的 channel（`ShuttingDown` + `WAITING_COMMITMENT_CONFIRMATION`，或 `Closed` + `UNCOOPERATIVE_*`）
-  - TLC 表：逐条列出 TLC 所在节点、channel、方向、状态、金额、过期时间，标出它当前在链下还是链上（链下 · 通道正常 / 协商关闭中 / Stale，链上 · 等待 commitment 上链 / 结算中 / 已结算）以及判断原因；按「危险 / 警告 / 提示 / 正常」排序，可按需关注 / 未结 / 链下 / 链上 / 全部筛选
+  - 对所有节点并发（默认 10）调用 `node_info` 和 `list_channels`（`include_closed: true`），保留有 TLC、被转发记录引用或处于强制关闭阶段的通道（`ShuttingDown` + `WAITING_COMMITMENT_CONFIRMATION`，或 `Closed` + `UNCOOPERATIVE_*`）
+  - 默认打开 **Payment Hash** 面板，也可访问 [本地 TLC 监控](http://127.0.0.1:4173/?view=tlcMonitor)。按完整哈希聚合，支持搜索支付哈希、通道 ID、节点名或对端公钥片段。每条转发从左到右显示「从上游收款 → 本节点 → 向下游付款」，同时列出两侧金额、链下进度、链上结果和剩余时间。到期间隔是上游到期时间减去下游到期时间
+  - 两侧常显可复制的通道 ID、Fiber 状态、对端连接情况。就绪通道另列启用配置，强关通道标出发起方。对端连接按 `list_peers` 核对，查询失败时标为未知。即使对端在线、配置启用，`Closed` 通道也已经关闭。若一侧 TLC 消失，按同一节点、同一链上的 `forwarding_channel_id` 查找该通道，保留缺失提示。展开凭据可以核对状态标志、余额、出站和入站 TLC 锁定金额以及 funding outpoint
+  - **已付未收风险** 优先列出下游已凭原像领取的转发。若上游已超时取回，标为「疑似亏损」。若上游收款没有凭据，标为警告，入站仍未结且已过期时升为危险。显示金额为这条转发的出站金额，实际损益仍需核对。点击「查看凭据」可复制完整哈希、查看两侧 TLC 与交易、跳到链上追踪。「核对本笔链上状态」会检查本笔两侧通道的 funding cell，若已花费则追踪链上结算。「检查全部链上状态」覆盖扫描保留的所有可追踪通道
+  - 相同哈希下的不同节点、分片或重试分行展示。仅在同一节点、同一链上通过转发字段唯一对应时连接两端。未匹配、移除、缺少交易凭据和查询失败均不推断收付成功。页面展示本次扫描返回的 TLC，节点已清理的记录可能缺失。筛选按整组保留上下游，混合结算的支付可以同时出现在链上和链下筛选中
+  - TLC 明细表：逐条列出 TLC 所在节点、channel、方向、状态、金额、过期时间，标出它当前在链下还是链上（链下 · 通道正常 / 协商关闭中 / Stale，链上 · 等待 commitment 上链 / 结算中 / 已结算）以及判断原因；按「危险 / 警告 / 提示 / 正常」排序，可按需关注 / 未结 / 链下 / 链上 / 全部筛选
   - 节点已处理移除的 TLC（如出站 `RemoteRemoved`）可在「全部」查看，不因过期计入「未结」或「需关注」。通道仍在链上结算不等于这笔 TLC 待退款；若链上仍锁有匹配的 HTLC 或已有领取交易，则按链上记录判断
   - 强制关闭表：通过 CKB RPC 从 funding outpoint 开始追踪 commitment 交易和之后的每一笔结算交易，展示发起方、commitment 交易与上链时间、可领取时间（commitment 上链时间 + delay）、每一步解锁了什么（HTLC preimage 领取 / 超时退回、本方 / 对方余额），以及仍锁在链上的余额、HTLC 和 capacity
-  - 扫描完成后自动检查仍在进行中的强关通道，以及转发记录指向、已被节点标为结算完毕的强关出站通道（同一 channel 5 分钟内不重复检查，已有最终结果的不再检查）；也可以单条「检查 / 重新检查」或「检查全部链上状态」。「追踪」会跳转到 Commitment Lock 视图并预填 funding 交易
+  - 扫描完成后自动检查仍在进行中的强关通道，以及已唯一配对、被节点标为结算完毕的入站和出站强关通道（同一 channel 5 分钟内不重复检查，已有最终结果的不再检查）；也可以单条「检查 / 重新检查」或「检查全部链上状态」。「追踪」会跳转到 Commitment Lock 视图并预填 funding 交易
   - 告警按当前节点判断。出站 TLC 由本方出资，链下已过期或进入安全窗口（默认 160 分钟）为危险，提前 60 分钟预警；链上已过期且经过 delay 仍未结算为警告，超过窗口为危险。入站由对方出资，仅因临期或过期显示提示，不等于已解决；涉及转发时，按本节点的转发通道、TLC 编号和支付哈希自动核对出站记录。能唯一匹配链上原像领取或超时退回时直接显示结论、出站金额和交易；仅标记移除、记录缺失或归属有歧义时标明结果未知。出站退款不等于入站已结。方向未知保留原告警等级，commitment 丢失、通道 Stale 等告警独立判断
   - 强关余额按实际广播方区分：对方强关时，witness 的 `0xFF` 领取本方余额、`0xFE` 领取对方余额；本方强关时相反。超过领取宽限期（60 分钟）后，仅对方余额尚存不计入「本方余额超时未领取」。只有解析到相应余额的领取记录才标注「已领取」，余额为零本身不是领取证明
   - 安全窗口可调；自动重扫默认关闭，可选每 1 / 5 / 15 分钟。两项设置保存在 `localStorage`（键名 `fiber-nodes-monits:tlcMonitor`）
-  - 存在危险项时，浏览器标签页标题前会加上 `(N) ⚠`，顶部导航按钮显示需关注的数量
+  - 存在危险项时，浏览器标签页标题前会加上 `(N) ⚠`，顶部导航按钮显示需关注的 Payment Hash 组数、独立强关告警数及扫描失败节点数之和
   - testnet / mainnet 节点使用内置的公共 CKB RPC；节点在自定义链上时，需要在页面上填写 CKB RPC URL 才能做链上检查
 - RPC 调试视图：
   - 选择一个节点后，可手动输入任意 Fiber JSON-RPC 方法名与 JSON 形式的 params，通过统一代理直接发起调用
@@ -79,6 +85,8 @@
 
 ```text
 fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
+├─ fiber-monitor          # Agent CLI 入口
+├─ cli/                   # 参数、只读 RPC 和 JSON 报告
 ├─ server/
 │  ├─ dev.ts          # 开发环境入口（npm run dev）
 │  ├─ prod.ts         # 生产环境入口（npm start）
@@ -88,9 +96,11 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 │  ├─ App.css         # 页面样式
 │  ├─ index.css       # 全局样式与变量
 │  ├─ components/
+│  │  ├─ PaymentFlows.tsx      # TLC 监控的 Payment Hash 收付对照视图
 │  │  ├─ NetworkTopology.tsx   # 网络拓扑（D3 + graph_*）
 │  │  └─ NetworkTopology.css
 │  ├─ lib/
+│  │  ├─ monitorScan.ts    # CLI 和网页共用的概览、扫描与并发控制
 │  │  ├─ rpc.ts       # 前端调用 /api/rpc 的封装
 │  │  ├─ storage.ts   # 节点列表的本地存储
 │  │  ├─ format.ts    # 展示相关的格式化工具
@@ -101,6 +111,78 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 │  └─ main.tsx        # React 入口
 └─ package.json
 ```
+
+## Agent 只读 CLI
+
+在仓库根目录安装依赖（`npm ci`）后运行 `./fiber-monitor --help`。也可用 `npm run -s cli --` 代替 `./fiber-monitor`。CLI 直连 RPC，无需启动网页，不读取浏览器节点列表。每次执行只扫描一次。
+
+```bash
+./fiber-monitor overview --node relay=http://127.0.0.1:8227
+./fiber-monitor tlc --node relay=http://127.0.0.1:8227 --summary --fail-on risk
+./fiber-monitor tlc --node relay=http://127.0.0.1:8227 --filter risk --pretty
+./fiber-monitor payment "$HASH" --node relay=http://127.0.0.1:8227
+./fiber-monitor force-close --node relay=http://127.0.0.1:8227 --onchain all
+```
+
+### 节点与认证
+
+- 单节点可以在运行环境中提供 `FIBER_RPC_URL` 和可选的 `FIBER_RPC_TOKEN`。显式传入 `--node` 或 `--config` 会替代这对环境变量，避免将令牌发到其他地址。
+- 无需认证时可重复指定 `--node [名称=]URL`。多个节点也可以用 `--config nodes.local` 读取 JSON 数组，或用 `--config -` 从标准输入读取。名称和地址各自唯一，省略名称时按顺序生成 `node-1` 等。
+- 仅使用受信任的配置。认证字段 `tokenEnv` 填令牌对应的环境变量名，令牌本身由运行环境提供。CLI 不保存配置，不输出节点地址、请求头或 RPC 原始错误正文。
+
+```json
+[
+  { "name": "relay-a", "rpcUrl": "http://127.0.0.1:8227", "tokenEnv": "FIBER_RELAY_A_TOKEN" },
+  { "name": "relay-b", "rpcUrl": "http://127.0.0.1:8228" }
+]
+```
+
+### 巡检与单笔核对
+
+1. 运行 `./fiber-monitor tlc --config nodes.local --summary`，先检查 `status`、`nodeErrors`、`peerErrors` 和 `onchain.issues`。汇总中 `counts.paidAtRisk` 是已付未收风险组数，其中 `counts.possibleLoss` 是发现两端收付不一致的组数。
+2. 运行 `./fiber-monitor tlc --config nodes.local --filter risk`。筛选可选 `all`、`risk`、`attention`、`forwarding`、`open`、`onchain`、`offchain`。筛选保留整个 Payment Hash 组，`matchedPayments` 为筛选后的组数，其余计数和 `--fail-on` 按筛选前的范围计算。
+3. 将完整的 `0x` 加 64 位十六进制支付哈希赋给 `HASH`，执行 `./fiber-monitor payment "$HASH" --config nodes.local`。等价的筛选入口为 `tlc --hash "$HASH"`。单笔查询会核对两侧通道，含只在转发字段中出现的通道。`found` 为 `false` 表示成功扫描的节点本次都没有返回该记录，若没找到且有节点扫描失败则为 `null`。
+4. 查看 `payments[].routes[]` 中每个中转节点的 `inbound` 和 `outbound`。两端各有 `amount`（RPC 原始整数字符串）、`displayAmount`、`offchain.status`、`onchain.outcome` 和 `onchain.settlementTxHash`。时间戳和时间差使用毫秒。缺失的一端为 `null`，方向不明的 TLC 放在 `unknown` 中。
+
+5. 单独读取 `routes[].upstreamChannel` 和 `routes[].downstreamChannel`。两者提供 `channelId`、`stateName`、`stateFlags`、`phase`、`initiator`、`enabled`、`peerConnected`、通道级余额及 `onchain.channelStatus`。余额使用 RPC 原始整数，关闭通道的余额是节点留存值。通道结算结果与单笔 TLC 的 `onchain.outcome` 分开判断。
+   - `source: "tlc"` 表示直接观测到该侧 TLC，`"forwarding"` 表示来自另一侧的转发引用。仅有引用时对侧 TLC 保持 `null`。通道未找到或不唯一时 `found` 为 `false`，没有通道 ID 时整个通道字段为 `null`。
+   - `peerConnected` 为 `true` 表示对端在连接列表中，为 `false` 表示可以核对且不在列表中，未知时为 `null`。`list_peers` 调用失败时保留付款记录和通道状态，通过 `peerErrors` 及退出码 3 报告。
+
+只输出本笔支付的通道和 TLC 对照可运行以下命令。
+
+```bash
+./fiber-monitor payment "$HASH" --config nodes.local | jq '.payments[].routes[] | {
+  node, verdict,
+  upstream: (.upstreamChannel | {channelId, stateName, enabled, peerConnected, source, chain: .onchain.channelStatus}),
+  inbound: .inbound.offchain.status,
+  downstream: (.downstreamChannel | {channelId, stateName, enabled, peerConnected, source, chain: .onchain.channelStatus}),
+  outbound: .outbound.offchain.status
+}'
+```
+
+| `routes[].verdict` | 含义 |
+|---|---|
+| `mismatch` | 下游已凭原像领取，上游已超时取回。优先核对两笔交易 |
+| `paidUnverified` | 下游已领取，尚无唯一的上游收款凭据 |
+| `bothClaimed` / `bothRefunded` | 两端均已领取或均已超时退回 |
+| `outboundRefund` | 出站款项已退回本方 |
+| `unverified` / `unmatched` / `outboundRemoved` | 缺少收付凭据、无法唯一配对或出站已移除而入站未结 |
+
+链下移除、通道关闭、记录已清理都不足以确认实际损益。每次调用独立，不保留网页的首次观测时间和链上缓存，无法从一次扫描判断某条 TLC 已经挂起多久。
+
+### 链上检查与退出码
+
+`--onchain auto` 默认检查进行中的强关通道和唯一匹配的已结束转发通道。精确哈希查询还会检查两端的 funding cell。`tlc --onchain all` 覆盖全部强关通道、所有 TLC 所在通道以及它们引用的转发通道。`force-close --onchain all` 仅核对强关通道。`--onchain off` 只读取 Fiber，此时已付未收风险为零也无法排除链上风险。主网和测试网默认使用内置公共 CKB RPC，会发送追踪所需的交易哈希、outpoint 和锁脚本。自定义链或需要指定单链 RPC 时传入 `--ckb-rpc URL`。默认每个 RPC 10 秒超时，可用 `--timeout-ms` 调整。安全窗口默认为 160 分钟，可用 `--window-minutes` 调整。
+
+除帮助外，正常执行向标准输出写入一份 `schemaVersion: 1` 的 JSON。默认单行，`--pretty` 可缩进。参数或配置错误向标准错误输出 JSON。Agent 应同时读取退出码和输出，部分失败时仍有可用数据。
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | 本次请求执行完成，默认不因告警退出 |
+| 1 | 所有节点均失败或工具运行失败 |
+| 2 | 参数或配置错误 |
+| 3 | 部分节点、对端连接列表或链上核对失败，优先于告警退出码 |
+| 4 | 达到 `--fail-on risk`（已付未收）、`danger`（危险支付组）或 `attention`（警告、危险支付组及独立强关告警） |
 
 ## 本地开发
 

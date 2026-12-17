@@ -4,6 +4,8 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "cli": "node ./fiber-monitor",
+    "test": "node --import tsx --test tests/*.test.ts",
     "dev": "tsx server/dev.ts",
     "build": "tsc -b && vite build",
     "lint": "eslint .",

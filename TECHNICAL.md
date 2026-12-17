@@ -36,7 +36,7 @@
   - 选中节点详情（Node Details）
 - Payment Hash 视图：跨节点扫描 `list_channels.pending_tlcs`
 - Channel Outpoint 视图：跨节点扫描 `list_channels`，按 `channel_outpoint` 匹配（可部分匹配）
-- TLC 监控：模块级组件 `TlcMonitorView`（行组件 `TlcMonitorTlcRow`、`ForceCloseMonitorRow`），跨节点扫描未结 TLC 与强制关闭 channel；数据模型与判定在 `src/lib/tlcMonitor.ts`，链上追踪在 `src/lib/ckb.ts` 的 `traceCommitmentSettlement`
+- TLC 监控：模块级组件 `TlcMonitorView`（默认支付视图 `src/components/PaymentFlows.tsx`，明细行组件 `TlcMonitorTlcRow`、`ForceCloseMonitorRow`），跨节点扫描未结 TLC 与强制关闭 channel；数据模型与判定在 `src/lib/tlcMonitor.ts`，链上追踪在 `src/lib/ckb.ts` 的 `traceCommitmentSettlement`
 - RPC 调试视图：手动调用任意 Fiber JSON-RPC 方法
 - Commitment Lock：`App.tsx` 内的 `CommitmentTraceView`，依赖 `src/lib/ckb.ts` 调 CKB RPC 与本地解析 / 追踪逻辑
 - Node Control：选中节点后的分标签快捷 RPC 表单（`connect_peer`、`open_channel` 等）
@@ -125,22 +125,32 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
   - 传入上次的 `settling` 报告时，若其 live cell 仍未花费，只用 1 次 `get_live_cell` 就直接返回旧报告
 - `resolveNetworkConfig`：内置 testnet / mainnet 默认 RPC 与默认 commitment code hash；支持 custom RPC + 自定义 code hash
 
+### 只读 CLI 和共享扫描
+
+- `fiber-monitor` 使用项目的 tsx 加载 `cli/main.ts`。`cli/options.ts` 解析节点、筛选和阈值，`cli/rpc.ts` 直连 Fiber 与 CKB，`cli/report.ts` 生成版本化 JSON。参见 [命令示例和退出码](README.md#agent-只读-cli)。
+- `src/lib/monitorScan.ts` 包含 `runWithConcurrency`、`fetchNodeSummary` 和 `scanTlcNodes`。网页默认通过 `callFiberRpc` 调用代理，CLI 注入有超时的直接传输函数。两者复用节点归一化和同链对端名称匹配。节点并发为 10，链上追踪并发为 4。
+- `traceCommitmentSettlement` 既接受网页 RPC URL，也接受 CLI 注入的 CKB 调用函数。CLI 对同链同一 funding outpoint 仅追踪一次。精确支付查询保留命中通道及其引用通道的全部 TLC 用于检查唯一性，报告只输出指定支付组。判定和筛选共用 `buildTlcMonitorData`、`matchesPaymentFilter` 和 `settlementOutcome`。
+- `npm test` 同时运行风险判定单元测试和本地模拟 RPC 的 CLI 子进程测试。
+
 ### src/lib/tlcMonitor.ts
 
 TLC 监控的数据模型与判定逻辑（纯函数，无 React 依赖）：
 
-- `buildMonitoredChannel`：把 `list_channels` 的一条原始 channel 转成 `MonitoredChannel`；只保留有 `pending_tlcs` 或处于强制关闭阶段的 channel
+- `buildMonitoredChannel`：归一化 `list_channels` 的通道状态、对端、启用配置、余额和 TLC。由 `selectTlcChannels` 按节点、链和通道 ID 保留有 TLC 和被转发记录引用的通道，全量扫描另保留所有强关通道
   - Fiber 状态到阶段：`ChannelReady` → `offchain`；`Stale` → `stale`；`ShuttingDown` + `WAITING_COMMITMENT_CONFIRMATION` → `forceClosing`（本方已广播 commitment），否则 `closing`；`Closed` + `UNCOOPERATIVE_*` + `WAITING_ONCHAIN_SETTLEMENT` → `settling`，只有 `UNCOOPERATIVE_*` → `settled`，其他 `Closed` → `closed`
   - 发起方：`UNCOOPERATIVE_REMOTE` → 对方，`UNCOOPERATIVE_LOCAL` 或 `forceClosing` → 本方
   - `channel_outpoint` 兼容对象、`0x…:index` 和 72 位十六进制（index 小端）三种形式
   - 已知 commitment 交易取 `shutdown_transaction_hash`，没有时取 `latest_commitment_transaction_hash`
 - `assessTlc`：给每个 TLC 定位置（`TlcPhase`）、级别和原因
-  - 匹配到链上解锁（payment hash 前缀 + 金额）优先显示领取方式和交易哈希。若匹配的 HTLC 仍在链上剩余列表，则继续监控，不以 RPC 的移除状态判断它已退款
+  - `settlementOf` 分别核对两端的 witness。按广播方和入站或出站方向确定 offered 位，匹配哈希（20 字节前缀或 32 字节完整值）、金额、到期时间。首步 HTLC、节点记录及解锁交易必须唯一。匹配到链上解锁优先显示领取方式和交易哈希。若匹配的 HTLC 仍在链上剩余列表，则继续监控，不以 RPC 的移除状态判断它已退款
   - 出站 `RemoteRemoved` / `RemoveWaitPrevAck` / `RemoveWaitAck`、入站 `LocalRemoved` 表示节点已处理移除，但未记录最终 ACK；`RemoveAckConfirmed` 才是链下移除已确认。没有相反的链上证据时，移除记录不触发过期告警或计入未结；这不是链上领取凭据，也不改变强关通道的结算阶段
   - 出站或方向未知：链下已过期或进入安全窗口为危险，提前 `WARNING_LEAD_MS`（1h）预警；等待 commitment 确认时过期为危险；链上结算超过 max(过期时间, 可领取时间) 后为警告，再超过安全窗口为危险
   - 入站：同一时间条件仅作提示（出资方是对端），转发关联会按同一节点、链、出站通道、TLC 编号、完整支付哈希核对；存在反向引用时也须一致。用出站金额（不含转发费）、秒级到期时间、广播方对应的方向和 witness 哈希比对。如果能唯一匹配，分别标出下游原像领取或本方超时退款和交易哈希；仅出站退款解除转发警告，入站状态不随之改变。缺失或模糊证据不推断付款结果。过期不标记已解决。commitment 丢失、Stale 和已观察到的移除或链上领取按原规则独立判断
 - `assessForceClose`：余额列和领取明细使用同一个节点到 witness 槽位的映射。不明确是哪方强关时仅展示原始槽位。超过 `CLAIM_GRACE_MS`（1h）本方余额仍大于零才计入本方告警与金额；本方为零且对方仍有余额则标为 `peerBalanceUnclaimed`，继续追踪。余额为零且有对应正金额解锁步骤时才标「已领取」
-- `buildTlcMonitorData`：生成排好序的 TLC 行、强制关闭行和统计（危险数、需关注数、链下 / 链上未结 TLC、超时未领取的 CKB 等，UDT channel 不计入 CKB 合计）
+- `pairForwardingLegs` 在同一监控节点、同一链内按通道、标准化后的 TLC 编号和完整支付哈希建立一对一关系。允许任一端提供完整转发引用，对端反向字段如存在必须吻合。缺失、冲突或多义时保留单侧行
+- `PaymentRoute.upstreamChannel` 和 `downstreamChannel` 独立于 `inbound` 和 `outbound`。缺少唯一匹配的 TLC 时，可按同一节点、链和转发通道 ID 查找通道，来源为 `forwarding`。通道级状态不能构造收付凭据，通道 ID 不唯一时保留引用并将通道置空
+- `buildPaymentGroups` 从全部 TLC 行生成按完整哈希（忽略大小写）聚合的支付视图。缺失或无效的哈希各自单列。同一哈希的重试、分片和不同节点独立判定，组内保留最高告警级别。已付款但上游超时退款排最前，随后是已付款但缺少收款凭据的记录。后者至少为警告，未结入站已过期时为危险。移除与通道结束只说明处理阶段，无法确定付款。金额按各自通道的 CKB 或 UDT 显示，不汇总为实际损失
+- `buildTlcMonitorData`：生成排好序的支付组、TLC 行、强制关闭行和统计（危险数、需关注数、链下 / 链上未结 TLC、超时未领取的 CKB 等，UDT channel 不计入 CKB 合计）
 - `pruneTlcFirstSeen`：扫描成功的节点上已经消失的 TLC 会从首次出现时间表中删除
 - `loadTlcMonitorSettings` / `saveTlcMonitorSettings`：设置持久化在 `localStorage` 的 `fiber-nodes-monits:tlcMonitor`
 
@@ -304,17 +314,17 @@ Node 端的 Fiber JSON-RPC 代理：
 
 ### 10. TLC 监控视图
 
-入口：顶部导航「🛡 TLC 监控」。首次进入时自动扫描一次，之后点「扫描全部节点」手动扫描，或开启自动重扫。
+入口：顶部导航「🛡 TLC 监控」或 `/?view=tlcMonitor`。首次进入时自动扫描一次，之后点「扫描全部节点」手动扫描，或开启自动重扫。
 
 1. `runTlcScan` 使用 `runWithConcurrency(nodes, 10, …)`，每个节点由 `scanNodeForTlcMonitor` 并行调用 `node_info` 和 `list_channels`（`include_closed: true`），失败的节点单独记录、不影响其他节点
-2. 每个 channel 经 `buildMonitoredChannel` 归类；全部完成后写入 `tlcScan`，并调用 `pruneTlcFirstSeen`
-3. 扫描结束后对 `forceClosing` / `settling` 阶段的 channel，以及被入站转发记录匹配到的 `settled` 出站 channel，以 `auto` 模式调用 `runTlcOnchainChecks`：
+2. 每个 channel 经 `buildMonitoredChannel` 归类。存在关联对端时，每节点调用一次 `list_peers`，公钥忽略十六进制大小写和前缀，旧版 `peer_id` 精确匹配。连接列表不全或失败时，无法核实的对端保留 `null` 并记录 `peerError`。全部完成后写入 `tlcScan`，并调用 `pruneTlcFirstSeen`。手动检查单笔或全部通道时也核对普通通道的 funding，存活时不查询未广播的 commitment 哈希
+3. 扫描结束后对 `forceClosing` / `settling` 阶段的 channel，以及转发两端唯一匹配的 `settled` channel，以 `auto` 模式调用 `runTlcOnchainChecks`：
    - 按 `chain_hash` 判断网络（`detectNetworkByChainHash` + `resolveNetworkConfig`），自定义链使用页面上填写的 CKB RPC URL
-   - `runWithConcurrency(jobs, 4, …)` 调用 `traceCommitmentSettlement`，结果按 `chain_hash|funding outpoint` 存入 `tlcChecks`；失败时保留上一次的报告并记录错误
+   - `runWithConcurrency(jobs, 4, …)` 调用 `traceCommitmentSettlement`，结果按 `chain_hash|funding outpoint` 存入 `tlcChecks`；失败时保留上一次的报告供重试，标出错误，支付视图不采用失败检查中的旧报告确认收付
    - 三种模式：`auto` 跳过已有最终结果（`settled` / `revoked` / `cooperative`）以及 `ONCHAIN_RECHECK_MS`（5 分钟）内检查过的 channel；`refresh`（「检查全部链上状态」）只跳过已有最终结果的；`force`（行内「检查 / 重新检查」）总是重新追踪
    - `tlcInFlightRef` 防止同一 channel 被并发重复检查
 4. `tlcData = buildTlcMonitorData(tlcScan, tlcChecks, tlcNow, 安全窗口)`；`tlcNow` 在扫描、检查完成时以及每 30 秒更新，渲染期间不直接调用 `Date.now()`
-5. 告警：`counts.danger > 0` 时 `document.title` 前加 `(N) ⚠`；导航按钮显示 `counts.attention`（危险 + 警告 TLC、需关注的强制关闭 channel、扫描失败的节点）
+5. 告警：`counts.danger > 0` 时 `document.title` 前加 `(N) ⚠`；导航按钮显示 `counts.attention`（按 Payment Hash 去重的危险和警告组、独立告警的强制关闭 channel、扫描失败的节点）。TLC 明细的级别和数量仍按单条 TLC 计算
 6. 自动重扫：`tlcSettings.autoRescanMinutes` 大于 0 时立即扫描一次，然后用 `useInterval` 定时扫描；默认关闭
 7. 「追踪」按钮调用 `openCommitmentTrace`：切到 Commitment Lock 视图，按 `chain_hash` 设置网络并预填 funding 交易哈希，不自动开始追踪
 

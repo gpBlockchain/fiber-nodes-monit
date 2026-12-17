@@ -25,6 +25,8 @@ Keep instructions concise and follow existing code patterns.
   - `npm run build` → TypeScript build + Vite bundle
   - `npm start` → production server (`server/prod.ts`)
   - `npm run lint` → ESLint over the project
+  - `./fiber-monitor --help` → read-only JSON CLI for agents
+  - `npm test` → monitor rules and CLI integration tests against local mock servers
 
 **Key files**
 - `src/App.tsx`
@@ -40,7 +42,8 @@ Keep instructions concise and follow existing code patterns.
     - Channel Outpoint view:
       - Cross-node `list_channels` scan; match `channel_outpoint` with case-insensitive partial match (`includes`)
     - TLC 监控 view (`viewMode === 'tlcMonitor'`; module-level `TlcMonitorView`, `TlcMonitorTlcRow`, `ForceCloseMonitorRow`):
-      - Cross-node `node_info` + `list_channels` scan (`runTlcScan` → `scanNodeForTlcMonitor`)
+      - Cross-node `node_info`, `list_channels` and `list_peers` scan (`runTlcScan` → `scanTlcNodes` → `scanNodeForTlcMonitor`)
+      - Opens `src/components/PaymentFlows.tsx` by default. `buildPaymentGroups` groups by full payment hash and displays separate transfers for each node and attempt. Keep the original TLC and force-close tables accessible in their tabs. Preserve the channel for a missing leg via the forwarding channel ID on the same node and chain. Leave that TLC unmatched. Show peer connectivity separately from channel state and enabled configuration.
       - Rates every pending TLC (off-chain vs on-chain, time to expiry vs safety window) and traces force-closed channels on CKB (`runTlcOnchainChecks` → `traceCommitmentSettlement`)
       - Raises a `(N) ⚠` prefix on `document.title` and a count badge on the nav button
     - RPC 调试 view:
@@ -55,8 +58,10 @@ Keep instructions concise and follow existing code patterns.
     - i18n: `src/lib/i18n.ts` (`zh` / `en`, persisted under `fiber-nodes-monits:lang`)
   - Contains helpers like:
     - `useInterval` hook
-    - `runWithConcurrency` concurrency helper
     - Derived views using `useMemo` (overviewRows, pendingTlcRows, etc.)
+
+- `src/lib/monitorScan.ts` shares the node summary, TLC scan and concurrency helper between the UI and CLI.
+- `cli/` contains the read-only agent commands. For a risk scan use `./fiber-monitor tlc --config nodes.local --filter risk`. For one payment use `./fiber-monitor payment "$HASH" --config nodes.local`. Read `upstreamChannel` and `downstreamChannel` on each route. Check `status`, `nodeErrors`, `peerErrors` and `onchain.issues` before interpreting results. CLI token values come from the environment. Keep them out of arguments, reports and logs.
 
 - `src/lib/rpc.ts`
   - `callFiberRpc<T>(node, method, params?)`:
@@ -113,13 +118,13 @@ Respect these invariants when modifying the project:
    - Express intent via clear naming and small helpers, not comments.
 
 3. **Local-only secrets**
-   - Node RPC URLs and tokens are stored only:
+   - The web app stores node RPC URLs and tokens only:
      - In browser `localStorage` (via `storage.ts`)
      - In in-memory data structures on the Node proxy side
    - Never log tokens or store them in files.
 
 4. **Concurrency control**
-   - When you need to call many nodes, use `runWithConcurrency` in `App.tsx`.
+   - When you need to call many nodes, use `runWithConcurrency` in `src/lib/monitorScan.ts`.
    - Default concurrency is **10** for:
      - Overview refresh (`pollSummaries`)
      - Payment Hash scan (`runPaymentSearch`)
@@ -253,12 +258,17 @@ When changing how often or when data is refreshed:
    - Witness slots are not the monitoring node's local/remote: the broadcaster's balance uses 0xFE (wire remote), the other party's uses 0xFF (wire local). Keep the shared report node-neutral and use `ourWitnessBalanceKind` for both remaining amounts and unlock labels.
    - Expiry alone primarily affects the offering side. Keep inbound TLCs open with a peer-risk notice; flag forwarding exposure separately. Do not downgrade unrelated channel or commitment failures.
 
-3. **Changing rules or states**
+3. **Payment Hash view in the TLC monitor**
+   - Use `pairForwardingLegs` for unique links from either direction on the same node and chain. Use `settlementOf` for direction-aware receipt checks on both sides. A common payment hash alone cannot establish a forwarding link. Removal or a final channel flag alone cannot establish payment.
+   - Keep downstream claims with upstream refunds or unverified receipts visible even when neither TLC is open. The alert badge counts payment groups plus independent channel and node alerts. The raw table still counts TLCs.
+   - Verify with `node --import tsx --test tests/tlcMonitor.test.ts` and `/?view=tlcMonitor`.
+
+4. **Changing rules or states**
    - Change thresholds in the `tlcMonitor.ts` constants.
    - Change state mapping in `getChannelPhase` / `getForceCloseInitiator`.
    - Add new reasons or results to the type unions and to both `zh` and `en` label maps in `i18n.ts` (`tlcReasonLabels`, `fcResultLabels`, `fcNoteLabels`).
 
-4. **Checking without a browser**
+5. **Checking without a browser**
    - Load `TlcMonitorView` through Vite `ssrLoadModule` and render it with `react-dom/server` `renderToStaticMarkup`.
    - Feed it a saved `list_channels` response plus `buildTlcMonitorData`.
 
