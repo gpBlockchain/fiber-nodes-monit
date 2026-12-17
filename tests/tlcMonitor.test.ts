@@ -195,6 +195,71 @@ test('confirmed cooperative closes finish the transfer without asserting fulfill
   assert.equal(inspection.paymentLevels.size, 0)
 })
 
+test('a missing referenced TLC on either side is marked as handled while the payment outcome stays unknown', () => {
+  for (const side of ['inbound', 'outbound'] as const) {
+    const p = cooperativePair()
+    p[side].tlcs = []
+    const { group, inspection } = p.read()
+    const [route] = group.routes
+    assert.equal(route[side], null)
+    assert.equal(route.verdict, 'tlcLookupEmpty')
+    assert.equal(route.first.assessment.forwarding?.outcome, 'tlcLookupEmpty')
+    assert.equal(settlementOutcome(route.first), 'unknown')
+    assert.equal(group.severity, 'ok')
+    assert.equal(inspection.verdict, 'clear')
+    assert.equal(inspection.paymentLevels.size, 0)
+    assert.equal(inspection.counts.emptyTlcPayments, 1)
+  }
+})
+
+test('other transfers can account for a live channel balance without obscuring an empty lookup', () => {
+  const p = cooperativePair()
+  const c = p.outbound
+  c.phase = 'offchain'
+  c.peerConnected = c.enabled = true
+  c.offeredTlcBalance = '0x12'
+  Object.assign(c.tlcs[0], { id: '9', paymentHash: fundingHash, amount: '18', progress: 'active',
+    expiryMs: now + windowMs * 2, forwardingChannelId: null, forwardingTlcId: null })
+  p.checks[checkKeyOf(c)!].report!.status = 'fundingLive'
+  assert.equal(p.read().inspection.counts.emptyTlcPayments, 1)
+  assert.equal(p.read().inspection.verdict, 'clear')
+  c.offeredTlcBalance = '0x13'
+  assert.equal(p.read().inspection.verdict, 'review')
+})
+
+test('conflicting references, incomplete traces and matching chain evidence are not empty lookups', () => {
+  type Pair = ReturnType<typeof cooperativePair>
+  const changes: ((p: Pair, c: OnchainCheck) => void)[] = [
+    p => { p.inbound.tlcs[0].forwardingTlcId = null },
+    p => { p.inbound.tlcs[0].progress = 'removing' },
+    p => { p.inbound.tlcs.push({ ...p.inbound.tlcs[0], id: '8' }) },
+    p => { p.channels.push(structuredClone(p.outbound)) },
+    p => { p.outbound.tlcs.push({ ...p.inbound.tlcs[0], id: '0x00', paymentHash: fundingHash }) },
+    p => { p.outbound.tlcs.push({ ...p.inbound.tlcs[0], id: '7', direction: 'outbound' }) },
+    p => { p.outbound.offeredTlcBalance = '1' },
+    (_, c) => { c.checkedAt-- },
+    (_, c) => { c.status = 'error' },
+    (_, c) => { c.report!.truncated = true },
+    (p, c) => {
+      p.outbound.phase = 'settled'
+      c.report = forwardingPair().report
+    },
+    (p, c) => {
+      p.outbound.phase = 'settling'
+      c.report = reportAfterClaim('0xFF')
+      c.report.remaining!.htlcs.push(forwardingPair().htlc)
+    },
+  ]
+  for (const change of changes) {
+    const p = cooperativePair()
+    p.outbound.tlcs = []
+    change(p, p.checks[checkKeyOf(p.outbound)!])
+    const { inspection } = p.read()
+    assert.equal(inspection.counts.emptyTlcPayments, 0, change.toString())
+    assert.notEqual(inspection.verdict, 'clear', change.toString())
+  }
+})
+
 test('completion needs two matching removals, zero balances and fresh, independent cooperative closes', () => {
   type Pair = ReturnType<typeof cooperativePair>
   const mutations: ((p: Pair, c: OnchainCheck) => void)[] = [
@@ -505,6 +570,14 @@ test('a completed cooperative pair cannot mask another relay losing funds on the
   assert.equal(inspection.counts.possibleLoss, 1)
   assert.equal(inspection.counts.paidAtRisk, 1)
   assert.equal(inspection.counts.findings, 1)
+  pair.outbound.tlcs = []
+  const missing = buildTlcMonitorData(scan, checks, now, windowMs)
+  const result = inspectTlcSafety(scan, checks, missing)
+  assert.deepEqual(missing.payments[0].routes.map(r => r.verdict), ['mismatch', 'tlcLookupEmpty'])
+  assert.equal(result.verdict, 'danger')
+  assert.equal(result.counts.emptyTlcPayments, 1)
+  assert.equal(result.counts.possibleLoss, 1)
+  assert.equal(result.counts.paidAtRisk, 1)
 })
 
 test('a paid downstream leg needs its own upstream proof, even with a removal or an old report', () => {

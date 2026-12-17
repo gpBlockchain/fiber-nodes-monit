@@ -314,7 +314,7 @@ export type TlcAssessment = {
 
 type ForwardingEvidence =
   | { outcome: 'paid' | 'refunded' | 'forwardingEnded'; txHash: string; amount: string; isUdt: boolean }
-  | { outcome: 'pending' | 'locked' | 'removed' | 'awaitingTrace' | 'checkFailed' | 'unmatched' | 'unproven' }
+  | { outcome: 'pending' | 'locked' | 'removed' | 'awaitingTrace' | 'checkFailed' | 'unmatched' | 'tlcLookupEmpty' | 'unproven' }
 
 type Leg = { channel: MonitoredChannel; tlc: MonitoredTlc }
 
@@ -415,9 +415,26 @@ function indexChannels(channels: MonitoredChannel[]) {
   return byChannel
 }
 
-function clearedForwardCandidates(channels: MonitoredChannel[], byChannel = indexChannels(channels)) {
+function hasEmptyTlcLookup({ channel, tlc }: Leg, target: MonitoredChannel) {
+  const id = canonicalTlcId(tlc.id)
+  const targetId = canonicalTlcId(tlc.forwardingTlcId)
+  if (tlc.progress !== 'removed' || tlc.direction === 'unknown' || id == null || targetId == null ||
+      !validHash(tlc.paymentHash) || !tlc.expiryMs || (toBigInt(tlc.amount) ?? 0n) <= 0n ||
+      channel.isUdt !== target.isUdt || checkKeyOf(channel) === checkKeyOf(target)) return false
+  if (channel.tlcs.some(t => t !== tlc && t.direction === tlc.direction && canonicalTlcId(t.id) === id)) return false
+  return target.tlcs.every(t => {
+    const candidateId = canonicalTlcId(t.id)
+    if (candidateId == null || !validHash(t.paymentHash) || candidateId === targetId ||
+        t.paymentHash.toLowerCase() === tlc.paymentHash.toLowerCase()) return false
+    return t.forwardingChannelId?.toLowerCase() !== channel.channelId.toLowerCase() || canonicalTlcId(t.forwardingTlcId) !== id
+  })
+}
+
+function forwardingCandidates(channels: MonitoredChannel[], byChannel = indexChannels(channels)) {
   type Reference = Leg & { middle: MonitoredChannel }
   const references = new Map<string, Reference[]>()
+  const byPayment = new Map<string, number>()
+  const paymentKey = (ref: Reference) => JSON.stringify([checkKeyOf(ref.middle), ref.tlc.paymentHash.toLowerCase()])
   for (const channel of channels) {
     for (const tlc of channel.tlcs) {
       const id = canonicalTlcId(tlc.forwardingTlcId)
@@ -427,12 +444,23 @@ function clearedForwardCandidates(channels: MonitoredChannel[], byChannel = inde
       if (!middle || !funding) continue
       const key = JSON.stringify([funding, id])
       const refs = references.get(key) ?? []
-      refs.push({ channel, tlc, middle })
+      const ref = { channel, tlc, middle }
+      refs.push(ref)
       references.set(key, refs)
+      const payment = paymentKey(ref)
+      byPayment.set(payment, (byPayment.get(payment) ?? 0) + 1)
     }
   }
-  const candidates: { start: Reference; end: Reference }[] = []
+  const cleared: { start: Reference; end: Reference }[] = []
+  const empty = new Map<MonitoredTlc, Reference>()
   for (const refs of references.values()) {
+    if (refs.length === 1) {
+      const [ref] = refs
+      const { channel, tlc, middle } = ref
+      if (byPayment.get(paymentKey(ref)) === 1 && byChannel.get(channelKey(channel, channel.channelId)) === channel &&
+          hasEmptyTlcLookup(ref, middle)) empty.set(tlc, ref)
+      continue
+    }
     if (refs.length !== 2) continue
     const start = refs.find(r => r.tlc.direction === 'inbound')
     const end = refs.find(r => r.tlc.direction === 'outbound')
@@ -449,9 +477,9 @@ function clearedForwardCandidates(channels: MonitoredChannel[], byChannel = inde
     const incoming = toBigInt(start.tlc.amount)
     const outgoing = toBigInt(end.tlc.amount)
     if (incoming == null || outgoing == null || outgoing <= 0n || incoming < outgoing) continue
-    candidates.push({ start, end })
+    cleared.push({ start, end })
   }
-  return candidates
+  return { cleared, empty }
 }
 
 export function autoOnchainChannels(channels: MonitoredChannel[]): MonitoredChannel[] {
@@ -462,8 +490,13 @@ export function autoOnchainChannels(channels: MonitoredChannel[]): MonitoredChan
     linked.add(incoming)
     linked.add(outgoing.tlc)
   }
-  const candidates = new Set(clearedForwardCandidates(channels).flatMap(({ start, end }) =>
+  const { cleared, empty } = forwardingCandidates(channels)
+  const candidates = new Set(cleared.flatMap(({ start, end }) =>
     [start.channel, start.middle, end.middle, end.channel]))
+  for (const { channel, middle } of empty.values()) {
+    candidates.add(channel)
+    candidates.add(middle)
+  }
   return channels.filter((c) => candidates.has(c) || c.phase === 'forceClosing' || c.phase === 'settling' ||
     c.tlcs.some(tlc => linked.has(tlc) && (c.phase === 'settled' || removedOnClosedChannel({ channel: c, tlc }))))
 }
@@ -844,7 +877,7 @@ export type TlcRow = Leg & { assessment: TlcAssessment; check: OnchainCheck | nu
 
 export type PaymentVerdict =
   | 'mismatch' | 'paidUnverified' | 'upstreamRefund' | 'bothClaimed' | 'bothRefunded'
-  | 'nextHopRefund' | 'cooperativeClosed' | 'forwardingEnded'
+  | 'nextHopRefund' | 'cooperativeClosed' | 'forwardingEnded' | 'tlcLookupEmpty'
   | 'outboundRefund' | 'received' | 'pending' | 'unverified' | 'unmatched' | 'outboundRemoved'
   | 'inboundOnly' | 'outboundOnly' | 'unknown'
 
@@ -903,13 +936,15 @@ export function settlementOutcome(row: TlcRow) {
   return row.assessment.locked ? 'locked' : 'unknown'
 }
 
+function isCooperativeSpend(report: CommitmentSettlementReport | null | undefined) {
+  return report?.status === 'cooperative' && report.commitmentTxStatus === 'committed' &&
+    validHash(report.commitmentTxHash ?? '') && !report.truncated && !report.remaining && !report.liveCell && !report.steps.length
+}
+
 function confirmedCooperativeClose(row: TlcRow, scannedAt: number) {
   const { check, tlc } = row
-  const report = check?.report
   return removedOnClosedChannel(row) && tlc.expiryMs != null && (toBigInt(tlc.amount) ?? 0n) > 0n &&
-    check?.status === 'done' && check.checkedAt >= scannedAt && !check.error &&
-    report?.status === 'cooperative' && report.commitmentTxStatus === 'committed' &&
-    validHash(report.commitmentTxHash ?? '') && !report.truncated && !report.remaining && !report.liveCell && !report.steps.length
+    check?.status === 'done' && check.checkedAt >= scannedAt && !check.error && isCooperativeSpend(check.report)
 }
 
 function paymentVerdict(first: TlcRow, incoming: TlcRow | null, outgoing: TlcRow | null, scannedAt: number): PaymentVerdict {
@@ -1032,6 +1067,27 @@ function confirmClearedForward(upstream: PaymentRoute, downstream: PaymentRoute,
   downstream.severity = last.assessment.severity
 }
 
+function allowsEmptyLookup(side: RouteChannel | null, direction: TlcDirection, hash: string, scannedAt: number) {
+  const channel = side?.channel
+  const check = side?.check
+  const report = check?.report
+  if (!channel || !report || !freshTrace(check, scannedAt)) return false
+  const matches = (h: CommitmentHtlc) => hash.startsWith(h.paymentHash.toLowerCase())
+  if (report.remaining?.htlcs.some(matches) || report.steps.some(step =>
+    step.htlcs.some(matches) || step.unlocks.some(u => u.htlc && matches(u.htlc)))) return false
+  if (channel.phase === 'offchain') {
+    if (report.status !== 'fundingLive') return false
+    const balance = direction === 'inbound' ? channel.receivedTlcBalance : channel.offeredTlcBalance
+    const locked = toBigInt(balance)
+    if (balance == null || locked === 0n) return true
+    const otherLocks = channel.tlcs.filter(t => t.direction === direction && t.progress !== 'removed')
+    return locked === otherLocks.reduce((sum, t) => sum + (toBigInt(t.amount) ?? 0n), 0n)
+  }
+  if (channel.phase === 'closed') return isCooperativeSpend(report) && zeroTlcBalances(channel)
+  return isForceClosePhase(channel.phase) && report.commitmentTxStatus === 'committed' && report.steps.length > 0 &&
+    (report.status === 'settled' || report.status === 'settling')
+}
+
 function buildPaymentGroups(
   rows: TlcRow[],
   pairs: Map<MonitoredTlc, Leg | null>,
@@ -1067,7 +1123,8 @@ function buildPaymentGroups(
     const route = makeRoute(row, leg ? byTlc.get(leg.tlc) ?? null : null, leg ? null : referencedChannel(row), scan.scannedAt)
     group.routes.push(route)
   }
-  for (const { start, end } of clearedForwardCandidates(scan.channels, byChannel)) {
+  const { cleared, empty } = forwardingCandidates(scan.channels, byChannel)
+  for (const { start, end } of cleared) {
     if (!mutualPeers(start.middle, end.middle, nodes)) continue
     const group = groups.get(start.tlc.paymentHash.toLowerCase())
     const upstream = group?.routes.find(r => r.first.tlc === start.tlc)
@@ -1077,6 +1134,15 @@ function buildPaymentGroups(
   for (const group of groups.values()) {
     if (validHash(group.hash)) correlateRefunds(group, nodes, scan.scannedAt)
     for (const route of group.routes) {
+      const { first } = route
+      if (route.verdict === 'unmatched' && empty.has(first.tlc) && nodes.has(first.channel.nodeId) &&
+          first.assessment.resolved && settlementOutcome(first) === 'unknown' &&
+          allowsEmptyLookup(route.upstreamChannel, 'inbound', group.hash, scan.scannedAt) &&
+          allowsEmptyLookup(route.downstreamChannel, 'outbound', group.hash, scan.scannedAt)) {
+        route.verdict = 'tlcLookupEmpty'
+        route.severity = first.assessment.severity
+        first.assessment.forwarding = { outcome: 'tlcLookupEmpty' }
+      }
       group.severity = maxSeverity(group.severity, route.severity)
       if (route.verdict === 'mismatch' || route.verdict === 'paidUnverified') group.paidAtRisk = true
     }

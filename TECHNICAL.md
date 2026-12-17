@@ -148,7 +148,11 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
 
 配对转发仅在两端都满足以下条件时判定为 `cooperativeClosed`。两个独立通道均为 `Closed` 且仅带 `COOPERATIVE` 标志，两侧 TLC 均确认移除且两条通道的收发 TLC 锁定余额均为零。本次扫描还须确认两笔 funding 均已由协商关闭交易花费。该结论不推断收款或退款，单侧收付结果仍保留 `unknown`。
 
-中间 TLC 已清理时，`clearedForwardCandidates` 在同一链上按中间通道的 funding outpoint 和规范化 TLC ID 汇总引用。仅接受两个不同节点上唯一的入站和出站引用，完整支付哈希及中间通道 ID 必须一致。三条通道必须是不同的 CKB 通道，入站金额不得小于出站且到期更晚。入站须确认移除，上游和中间通道均为 `ChannelReady` 且双向锁定余额为零，中间双方均未返回任何 TLC。
+`forwardingCandidates` 在同一链上按引用通道的 funding outpoint 和规范化 TLC ID 汇总转发引用。
+
+单侧引用对应的 TLC 查询为空时，`tlcLookupEmpty` 表示默认已处理。节点必须成功返回完整通道列表，引用唯一，可见侧已确认移除。目标通道可包含其他支付，但不能有相同 TLC ID、同一 Payment Hash 或指回原记录的 TLC。两端须有本轮有效的链上检查，匹配该哈希的 HTLC、解锁凭据或无法解释的同方向链下锁定余额都阻止这一判定。保留缺失侧为 `null` 和实际收付结果 `unknown`。`counts.emptyTlcPayments` 按 Payment Hash 去重，网页及 Discord 单独展示，巡检不因此新增发现。
+
+两个节点同时引用同一条已清理的中间 TLC 时，仅接受唯一的入站和出站引用，完整支付哈希及中间通道 ID 必须一致。三条通道必须是不同的 CKB 通道，入站金额不得小于出站且到期更晚。入站须确认移除，上游和中间通道均为 `ChannelReady` 且双向锁定余额为零，中间双方均未返回任何 TLC。
 
 两个节点须互认公钥且通道数据完整。`confirmClearedForward` 要求本轮上游和中间 funding 均存活，末端强关已结算且有唯一的超时退款凭据。上一跳标为 `forwardingEnded`，通过 `nextHopRefund` 引用末端交易。末端标为 `outboundRefund`。保留原始 TLC 和单侧收付结果，其他转发及独立告警仍单独判定。
 

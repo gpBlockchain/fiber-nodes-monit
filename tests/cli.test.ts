@@ -311,7 +311,45 @@ test('CI retains loss evidence and sends an alert even when another node is down
   assert.ok(!notice.content.includes(url) && !notice.content.includes(testToken))
 })
 
-test('check distinguishes a missing TLC from loss and a missing channel from a complete scan', async t => {
+test('empty linked TLC after removal is a normal marker in CLI, CI and Discord, without a fabricated receipt', async t => {
+  const snapshot = forwardingSnapshot()
+  const [up, down] = snapshot.channels
+  up.received_tlc_balance = down.received_tlc_balance = '0x0'
+  up.pending_tlcs[0].status = { Inbound: 'RemoveAckConfirmed' }
+  down.pending_tlcs = []
+  const { url } = await mockRpc(t, snapshot)
+  const args = ['--node', url, '--ckb-rpc', url + '/ckb']
+  const { code, result } = await invoke(['check', '--evidence', ...args])
+  assert.equal(code, 0)
+  assert.equal(result.verdict, 'clear')
+  assert.equal(result.counts.emptyTlcPayments, 1)
+  assert.equal(result.counts.findings, 0)
+  assert.equal(result.counts.paidAtRisk, 0)
+  assert.equal(result.counts.possibleLoss, 0)
+  const route = result.payments[0].routes[0]
+  assert.equal(route.verdict, 'tlcLookupEmpty')
+  assert.equal(route.severity, 'ok')
+  assert.equal(route.outbound, null)
+  assert.equal(route.inbound.onchain.outcome, 'unknown')
+  assert.equal(route.downstreamChannel.found, true)
+  assert.equal(route.downstreamChannel.pendingTlcCount, 0)
+  const notice = await buildNotification(JSON.stringify(result), { CHECK_EXIT_CODE: '0', CHECK_OUTCOME: 'success' })
+  assert.equal(notice.alert, false)
+  assert.match(notice.content, /巡检正常/)
+  assert.match(notice.content, /TLC 查询为空 1 笔/)
+  assert.doesNotMatch(notice.content, /待核实|警告|<@/)
+  const auto = await invoke(['tlc', '--fail-on', 'attention', ...args])
+  assert.equal(auto.code, 0)
+  assert.equal(auto.result.onchain.selectedChannels, 2)
+  assert.equal(auto.result.payments[0].routes[0].verdict, route.verdict)
+  Reflect.deleteProperty(down, 'pending_tlcs')
+  const incomplete = await invoke(['check', '--evidence', ...args])
+  assert.equal(incomplete.code, 3)
+  assert.equal(incomplete.result.counts.emptyTlcPayments, 0)
+  assert.equal(incomplete.result.nodes[0].findings[0].reason, 'channelDataMissing')
+})
+
+test('check distinguishes a missing TLC on an open forward from loss and a missing channel from a complete scan', async t => {
   const snapshot = forwardingSnapshot()
   snapshot.channels[1].pending_tlcs = []
   const { url } = await mockRpc(t, snapshot)
