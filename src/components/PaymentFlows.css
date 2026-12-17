@@ -502,11 +502,11 @@
 .inspectionPanel [data-verdict=clear],
 .inspectionPanel[data-verdict=clear] { --verdict: var(--accent); }
 .inspectionPanel [data-verdict=review],
-.inspectionPanel[data-verdict=review] { --verdict: #b5cdff; }
+.inspectionPanel[data-verdict=review] { --verdict: #f3d575; }
 .inspectionPanel [data-verdict=incomplete],
 .inspectionPanel[data-verdict=incomplete],
 .inspectionPanel [data-verdict=warning],
-.inspectionPanel[data-verdict=warning] { --verdict: var(--warn); }
+.inspectionPanel[data-verdict=warning] { --verdict: #ffa463; }
 .inspectionPanel [data-verdict=danger],
 .inspectionPanel[data-verdict=danger] { --verdict: #ff8096; }
 

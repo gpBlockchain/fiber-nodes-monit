@@ -132,12 +132,46 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 ```
 
 3. 单节点也可改用 `FIBER_RPC_URL` 和可选的 `FIBER_RPC_TOKEN`，与 `FIBER_NODES_JSON` 二选一。主网和测试网默认使用公共 CKB RPC。自定义链可加 `FIBER_CKB_RPC_URL`，此时所有待核对通道须属于同一条链。
-4. 在 **Actions → Fiber TLC 巡检 → Run workflow** 选择默认分支，手动运行一次，核对 Discord 消息。GitHub 托管 runner 的 `127.0.0.1` 指向 runner 自身。内网节点需要让 runner 能访问其 RPC。
+4. 首次部署时，在可信机器上用下面的命令生成独立的归档密钥并写入 Actions Secret `FIBER_HISTORY_KEY`。请在仓库目录运行，妥善备份密钥。轮换前保留旧密钥以读取旧记录。
+
+```bash
+(
+  set -eu
+  umask 077
+  mkdir -p "$HOME/.config/fiber-monitor"
+  key="$HOME/.config/fiber-monitor/history.key"
+  set -C
+  openssl rand -hex 32 > "$key"
+  gh secret set FIBER_HISTORY_KEY < "$key"
+)
+```
+
+5. 在 **Actions → Fiber TLC 巡检 → Run workflow** 选择默认分支，手动运行一次，核对 Discord 消息。GitHub 托管 runner 的 `127.0.0.1` 指向 runner 自身。内网节点需要让 runner 能访问其 RPC。
 
 工作流通过步骤级 `env` 注入 [Actions Secrets](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)。请使用 HTTPS 或受保护的内网连接。不要将令牌或 Webhook 写入仓库。`FIBER_NODES_JSON` 只允许引用 `FIBER_NODE_TOKEN_数字` 形式的环境变量。新增令牌组时也要在巡检步骤的 `env` 中加入对应映射。环境变量 JSON 兼容直接填写 `token`，建议使用独立 Secret 以便轮换与日志脱敏。本地 `--config` 文件仍使用 `tokenEnv`。
 
-- 全部节点及相关通道检查完整且 `verdict=clear` 时，Discord 收到**正常摘要**，不提醒任何用户。
-- 危险、警告、待核实、数据不完整、配置错误及巡检失败都会**提醒用户 `802020984097734656`**。消息优先列出收付不一致的 Payment Hash、节点、上下游通道和到期时间。超长消息显示省略数量。Webhook 投递失败或巡检异常时，Actions 标记本次运行为失败。
+| Discord 消息 | 触发条件 | 提醒指定用户 | CI |
+|---|---|---|---|
+| 🔴 疑似亏损 | 同一次转发中，下游凭原像领取且上游已超时退款 | 是 | 失败 |
+| 🟠 资金风险 | 已付未核实、出站超时、强关异常等危险或警告 | 是 | 失败 |
+| 🟡 待核实摘要 | 巡检完整，仅有转发不匹配、收付结果未知等待核实记录 | 否 | 通过 |
+| 🟢 巡检正常 | 巡检完整且未发现风险，含正常等待 HTLC 的强关通道 | 否 | 通过 |
+
+读取不完整、配置错误、执行或归档失败会单独报告巡检异常，提醒用户 `802020984097734656` 并使工作流失败。投递失败也会使工作流失败。消息优先展示紧急支付的完整 Payment Hash 和通道信息，待核实项按节点和原因合并。
+
+### 查询加密巡检历史
+
+每次生成有效报告后，CI 将本次快照加密保存为 Actions Artifact，保留 30 天。收付证据包括当时仍可见的 TLC、上下游通道状态、强关和链上结算交易。若中间通道两端都已确认移除，下一跳的退款仅用于辅助判断，中间通道仍标为待核实。
+
+在有密钥的机器上，将 Discord 运行链接末尾的数字作为 `RUN_ID`，`HASH` 使用完整的 32 字节 Payment Hash。可将多次运行下载到同一目录，查询结果按时间排序。
+
+```bash
+gh run download "$RUN_ID" --name fiber-tlc-history-1 --dir history.local
+./fiber-monitor history history.local --hash "$HASH" --pretty
+./fiber-monitor history history.local --pretty
+```
+
+重跑时把制品名末尾的 `1` 改为对应的尝试次数。查询离线运行，优先读取 `FIBER_HISTORY_KEY`，其次读取 `~/.config/fiber-monitor/history.key`。解密输出包含支付和通道信息，请勿公开。某次快照的 `found=false` 仅表示当时没有看到该笔记录。
 
 巡检仅覆盖本次能读取的记录。4 小时的间隔长于默认 160 分钟安全窗口，短时 TLC 可能在两次巡检之间完成或过期。
 
@@ -181,7 +215,7 @@ Agent 先读 `status` 判断本次数据是否完整，再读 `verdict` 和 `nod
 | `review` | 有待核实记录，如转发未匹配且没有出站退款凭据、仍有未匹配的链上 HTLC，或未结 TLC 通道已停用 |
 | `clear` | 本次可见的 TLC 与强关记录未触发以上条件。节点已清理的记录无法据此核实 |
 
-只有 `status=complete` 且 `verdict=clear` 时 `check` 返回 0。巡检固定使用 `--onchain all`，自定义告警筛选请使用 `tlc`。如需复查，复制 `nodes[].findings[].paymentHash` 后运行 `./fiber-monitor payment "$HASH" --config nodes.local`。
+默认只有 `status=complete` 且 `verdict=clear` 时 `check` 返回 0。CI 使用 `./fiber-monitor check --fail-on warning --evidence`，完整且仅有待核实项时也返回 0，同时保留 `verdict=review`。可单独用 `--evidence` 附带完整支付和强关明细，与 `--summary` 互斥。巡检始终核对全部相关通道。如需复查当前状态，运行 `./fiber-monitor payment "$HASH" --config nodes.local`。
 
 ### 巡检与单笔核对
 
@@ -228,7 +262,7 @@ Agent 先读 `status` 判断本次数据是否完整，再读 `verdict` 和 `nod
 | 1 | 所有节点均失败或工具运行失败 |
 | 2 | 参数或配置错误 |
 | 3 | 部分节点、对端连接列表或链上核对失败，优先于告警退出码 |
-| 4 | `check` 巡检完整但有待核实或告警项，或其他命令达到 `--fail-on` 指定的级别 |
+| 4 | `check` 巡检完整且风险达到阈值（默认包含待核实，`--fail-on warning` 仅警告及以上），或其他命令达到指定告警级别 |
 
 ## 本地开发
 

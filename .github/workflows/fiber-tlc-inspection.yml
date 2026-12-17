@@ -44,9 +44,29 @@ jobs:
         run: |
           umask 077
           code=0
-          ./fiber-monitor check > "$RUNNER_TEMP/fiber-check.json" || code=$?
+          ./fiber-monitor check --fail-on warning --evidence > "$RUNNER_TEMP/fiber-check.json" || code=$?
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           exit "$code"
+
+      - name: 加密巡检报告和收付凭据
+        id: archive
+        if: ${{ !cancelled() && steps.check.outputs.exit_code != '' && steps.check.outputs.exit_code != '2' }}
+        timeout-minutes: 1
+        env:
+          FIBER_HISTORY_KEY: ${{ secrets.FIBER_HISTORY_KEY }}
+        run: node cli/history.ts
+
+      - name: 保留 30 天加密巡检记录
+        id: upload
+        if: ${{ !cancelled() && steps.archive.outcome == 'success' }}
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: fiber-tlc-history-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fiber-check-${{ github.run_id }}-${{ github.run_attempt }}.enc
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
 
       - name: 发送 Discord 巡检结果
         if: ${{ !cancelled() }}
@@ -55,4 +75,6 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           CHECK_OUTCOME: ${{ steps.check.outcome }}
           CHECK_EXIT_CODE: ${{ steps.check.outputs.exit_code }}
+          ARCHIVE_OUTCOME: ${{ steps.archive.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
         run: node cli/discord.ts

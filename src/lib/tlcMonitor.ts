@@ -606,6 +606,7 @@ export type ForceCloseResult =
   | 'confirming'
   | 'commitmentMissing'
   | 'awaitingDelay'
+  | 'awaitingHtlcs'
   | 'awaitingSettlement'
   | 'ownBalanceUnclaimed'
   | 'peerBalanceUnclaimed'
@@ -627,6 +628,7 @@ const FORCE_CLOSE_RESULT_ORDER: ForceCloseResult[] = [
   'checkFailed',
   'confirming',
   'awaitingDelay',
+  'awaitingHtlcs',
   'peerBalanceUnclaimed',
   'awaitingSettlement',
   'notChecked',
@@ -646,6 +648,7 @@ export type ForceCloseAssessment = {
   ourBalanceClaimed: boolean
   theirBalanceClaimed: boolean
   pendingHtlcs: number
+  lastHtlcExpiryMs: number | null
 }
 
 export function assessForceClose(
@@ -664,6 +667,7 @@ export function assessForceClose(
   let ourBalanceClaimed = false
   let theirBalanceClaimed = false
   let pendingHtlcs = 0
+  let lastHtlcExpiryMs: number | null = null
 
   if (!report) {
     result = check?.status === 'error' ? 'checkFailed' : 'notChecked'
@@ -680,6 +684,9 @@ export function assessForceClose(
     const remaining = report.remaining
     if (remaining) {
       pendingHtlcs = remaining.htlcs.length
+      if (pendingHtlcs && remaining.htlcs.every(h => Number.isSafeInteger(h.expiryMs) && h.expiryMs > 0)) {
+        lastHtlcExpiryMs = Math.max(...remaining.htlcs.map(h => h.expiryMs))
+      }
       const ourKind = ourWitnessBalanceKind(channel.initiator)
       if (ourKind) {
         ourAmount = ourKind === 'localBalance' ? remaining.localAmount : remaining.remoteAmount
@@ -691,7 +698,12 @@ export function assessForceClose(
       }
     }
     const graceOver = claimableAt != null && now > claimableAt + CLAIM_GRACE_MS
-    if (graceOver && (toBigInt(ourAmount) ?? 0n) > 0n) {
+    const waitingForHtlcs = lastHtlcExpiryMs != null && lastHtlcExpiryMs > now &&
+      (toBigInt(ourAmount) ?? 0n) > 0n && (toBigInt(theirAmount) ?? 0n) > 0n
+    if (claimableAt != null && now >= claimableAt && waitingForHtlcs) {
+      result = 'awaitingHtlcs'
+      ownSeverity = 'info'
+    } else if (graceOver && (toBigInt(ourAmount) ?? 0n) > 0n) {
       result = 'ownBalanceUnclaimed'
       ownSeverity = 'warning'
     } else if (graceOver && toBigInt(ourAmount) === 0n && (toBigInt(theirAmount) ?? 0n) > 0n) {
@@ -743,6 +755,7 @@ export function assessForceClose(
     ourBalanceClaimed,
     theirBalanceClaimed,
     pendingHtlcs,
+    lastHtlcExpiryMs,
   }
 }
 
@@ -776,6 +789,7 @@ export type TlcRow = Leg & { assessment: TlcAssessment; check: OnchainCheck | nu
 
 export type PaymentVerdict =
   | 'mismatch' | 'paidUnverified' | 'upstreamRefund' | 'bothClaimed' | 'bothRefunded'
+  | 'nextHopRefund'
   | 'outboundRefund' | 'received' | 'pending' | 'unverified' | 'unmatched' | 'outboundRemoved'
   | 'inboundOnly' | 'outboundOnly' | 'unknown'
 
@@ -788,6 +802,7 @@ export type PaymentRoute = {
   verdict: PaymentVerdict
   severity: TlcSeverity
   expiryDeltaMs: number | null
+  nextHopRefund?: { node: string; channelId: string; txHash: string }
 }
 
 export type RouteChannel = {
@@ -890,14 +905,48 @@ function compareRoutes(a: PaymentRoute, b: PaymentRoute): number {
   return routeRank(b) - routeRank(a) || compareTlcRows(urgent(a), urgent(b))
 }
 
+function correlateRefunds(group: PaymentGroup, nodes: Map<string, string>, scannedAt: number) {
+  const fresh = (row: TlcRow) => row.check?.status === 'done' && row.check.checkedAt >= scannedAt &&
+    row.check.report && !row.check.report.truncated && row.check.report.steps.every(s => s.parsed && !s.revocation)
+  const removed = (row: TlcRow) => row.tlc.progress === 'removed' && row.channel.phase === 'offchain' &&
+    fresh(row) && row.check?.report?.status === 'fundingLive'
+  const peer = (row: TlcRow) => row.channel.peerField === 'pubkey' ? row.channel.peer?.toLowerCase().replace(/^0x/, '') : null
+  for (const route of group.routes) {
+    const { inbound, outbound } = route
+    if (route.verdict !== 'upstreamRefund' || !inbound || !outbound || !fresh(inbound) || !removed(outbound)) continue
+    const shared = checkKeyOf(outbound.channel)
+    const id = canonicalTlcId(outbound.tlc.id)
+    const owner = nodes.get(outbound.channel.nodeId)
+    if (!shared || id == null || !owner || !peer(outbound) || owner === peer(outbound)) continue
+    const mirrors = group.routes.filter(({ inbound: other }) => other &&
+      other.channel.nodeId !== outbound.channel.nodeId && checkKeyOf(other.channel) === shared &&
+      other.channel.channelId.toLowerCase() === outbound.channel.channelId.toLowerCase() &&
+      canonicalTlcId(other.tlc.id) === id)
+    if (mirrors.length !== 1) continue
+    const { inbound: other, outbound: end } = mirrors[0]
+    if (!other || !end || !removed(other) || !fresh(end) ||
+        peer(other) !== owner || nodes.get(other.channel.nodeId) !== peer(outbound) ||
+        outbound.tlc.expiryMs == null || outbound.tlc.expiryMs !== other.tlc.expiryMs ||
+        toBigInt(outbound.tlc.amount) == null || toBigInt(outbound.tlc.amount) !== toBigInt(other.tlc.amount) ||
+        outbound.channel.isUdt !== other.channel.isUdt || settlementOutcome(end) !== 'refundedToUs' ||
+        !end.assessment.settledTxHash || checkKeyOf(end.channel) === checkKeyOf(inbound.channel)) continue
+    route.nextHopRefund = {
+      node: end.channel.nodeName, channelId: end.channel.channelId, txHash: end.assessment.settledTxHash,
+    }
+    route.verdict = 'nextHopRefund'
+    route.severity = maxSeverity('info', maxSeverity(inbound.assessment.severity, outbound.assessment.severity))
+  }
+}
+
 function buildPaymentGroups(
   rows: TlcRow[],
   pairs: Map<MonitoredTlc, Leg | null>,
-  channels: MonitoredChannel[],
+  scan: TlcMonitorScan,
   checks: Record<string, OnchainCheck>,
 ): PaymentGroup[] {
+  const nodes = new Map(scan.nodes.map(n => [n.nodeId, n.pubkey?.toLowerCase().replace(/^0x/, '') ?? '']))
   const byChannel = new Map<string, MonitoredChannel | null>()
-  for (const channel of channels) {
+  for (const channel of scan.channels) {
     const key = channelKey(channel, channel.channelId)
     byChannel.set(key, byChannel.has(key) ? null : channel)
   }
@@ -926,10 +975,15 @@ function buildPaymentGroups(
     const leg = pairs.get(row.tlc)
     const route = makeRoute(row, leg ? byTlc.get(leg.tlc) ?? null : null, leg ? null : referencedChannel(row))
     group.routes.push(route)
-    group.severity = maxSeverity(group.severity, route.severity)
-    if (route.verdict === 'mismatch' || route.verdict === 'paidUnverified') group.paidAtRisk = true
   }
-  for (const group of groups.values()) group.routes.sort(compareRoutes)
+  for (const group of groups.values()) {
+    if (validHash(group.hash)) correlateRefunds(group, nodes, scan.scannedAt)
+    for (const route of group.routes) {
+      group.severity = maxSeverity(group.severity, route.severity)
+      if (route.verdict === 'mismatch' || route.verdict === 'paidUnverified') group.paidAtRisk = true
+    }
+    group.routes.sort(compareRoutes)
+  }
   return Array.from(groups.values()).sort((a, b) => compareRoutes(a.routes[0], b.routes[0]) || a.key.localeCompare(b.key))
 }
 
@@ -1014,7 +1068,7 @@ export function buildTlcMonitorData(
   tlcRows.sort(compareTlcRows)
   forceCloseRows.sort(compareForceCloseRows)
 
-  const payments = buildPaymentGroups(tlcRows, pairs, scan.channels, checks)
+  const payments = buildPaymentGroups(tlcRows, pairs, scan, checks)
   const openTlcs = tlcRows.filter((r) => !r.assessment.resolved)
   const tlcOnchain = openTlcs.filter((r) => isOnchainTlcPhase(r.assessment.phase)).length
   const tlcDanger = tlcRows.filter((r) => r.assessment.severity === 'danger').length
