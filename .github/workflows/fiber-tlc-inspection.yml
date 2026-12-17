@@ -1,0 +1,58 @@
+name: Fiber TLC 巡检
+
+on:
+  schedule:
+    - cron: '17 */4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fiber-tlc-inspection
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: 安装巡检依赖
+        timeout-minutes: 5
+        run: npm ci --include=dev --ignore-scripts --no-audit --no-fund
+
+      - name: 巡检节点、转发 TLC 和强关通道
+        id: check
+        timeout-minutes: 18
+        env:
+          FIBER_NODES_JSON: ${{ secrets.FIBER_NODES_JSON }}
+          FIBER_NODE_TOKEN_1: ${{ secrets.FIBER_NODE_TOKEN_1 }}
+          FIBER_NODE_TOKEN_2: ${{ secrets.FIBER_NODE_TOKEN_2 }}
+          FIBER_NODE_TOKEN_3: ${{ secrets.FIBER_NODE_TOKEN_3 }}
+          FIBER_RPC_URL: ${{ secrets.FIBER_RPC_URL }}
+          FIBER_RPC_TOKEN: ${{ secrets.FIBER_RPC_TOKEN }}
+          FIBER_CKB_RPC_URL: ${{ secrets.FIBER_CKB_RPC_URL }}
+        run: |
+          umask 077
+          code=0
+          ./fiber-monitor check > "$RUNNER_TEMP/fiber-check.json" || code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
+
+      - name: 发送 Discord 巡检结果
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          CHECK_OUTCOME: ${{ steps.check.outcome }}
+          CHECK_EXIT_CODE: ${{ steps.check.outputs.exit_code }}
+        run: node cli/discord.ts

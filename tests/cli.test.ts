@@ -5,6 +5,7 @@ import { once } from 'node:events'
 import { fileURLToPath } from 'node:url'
 import test, { type TestContext } from 'node:test'
 import { parseOptions } from '../cli/options'
+import { buildNotification } from '../cli/discord'
 
 const cli = fileURLToPath(new URL('../fiber-monitor', import.meta.url))
 const hash = (n: number) => '0x' + n.toString(16).padStart(2, '0').repeat(32)
@@ -16,7 +17,9 @@ const testToken = 'test-only-no-output'
 
 async function invoke(args: string[], input = '', env: Record<string, string> = {}) {
   const child = spawn(process.execPath, [cli, ...args], {
-    env: { ...process.env, FIBER_RPC_URL: '', FIBER_RPC_TOKEN: '', ...env },
+    env: {
+      ...process.env, FIBER_RPC_URL: '', FIBER_RPC_TOKEN: '', FIBER_NODES_JSON: '', FIBER_CKB_RPC_URL: '', ...env,
+    },
     timeout: 15000,
   })
   let stdout = ''
@@ -26,9 +29,10 @@ async function invoke(args: string[], input = '', env: Record<string, string> = 
   child.stdin.end(input)
   const [code] = await once(child, 'close')
   assert.ok(!stdout.includes(testToken) && !stderr.includes(testToken))
-  assert.equal(stderr, '')
-  assert.equal(stdout.trim().split('\n').length, 1)
-  const result = JSON.parse(stdout)
+  const output = code === 2 ? stderr : stdout
+  assert.equal(code === 2 ? stdout : stderr, '')
+  assert.equal(output.trim().split('\n').length, 1)
+  const result = JSON.parse(output)
   assert.equal(result.schemaVersion, 1)
   return { code, result }
 }
@@ -184,6 +188,86 @@ test('check requires complete live funding and peer evidence before returning cl
   assert.equal(unknown.code, 3)
   assert.equal(unknown.result.verdict, 'incomplete')
   assert.equal(unknown.result.nodes[0].findings[0].reason, 'peerListMissing')
+})
+
+test('CI rejects invalid or ambiguous environment configuration and keeps tokens out of files and error output', async () => {
+  const url = 'http://127.0.0.1:8227'
+  const nodes = JSON.stringify([{ name: 'relay', rpcUrl: url, token: testToken }])
+  const bad = [
+    await invoke(['check'], '', { FIBER_NODES_JSON: testToken }),
+    await invoke(['check'], '', { FIBER_NODES_JSON: nodes, FIBER_RPC_URL: url }),
+    await invoke(['check'], '', { FIBER_NODES_JSON: JSON.stringify([{ rpcUrl: url, tokenEnv: 'PATH' }]) }),
+    await invoke(['check'], '', {
+      FIBER_NODES_JSON: JSON.stringify([{ rpcUrl: url, token: testToken, tokenEnv: 'FIBER_NODE_TOKEN_1' }]),
+      FIBER_NODE_TOKEN_1: testToken,
+    }),
+    await invoke(['check'], '', {
+      FIBER_NODES_JSON: JSON.stringify([{ rpcUrl: url, tokenEnv: 'FIBER_NODE_TOKEN_1' }]),
+      FIBER_NODE_TOKEN_1: '',
+    }),
+    await invoke(['check', '--config', '-'], nodes),
+  ]
+  for (const { code, result } of bad) {
+    assert.equal(code, 2)
+    assert.equal(result.status, 'failed')
+    assert.doesNotMatch(result.error, /127\.0\.0\.1/)
+  }
+})
+
+test('CI checks multiple environment nodes without sharing credentials with other nodes, CKB or Discord', async t => {
+  const { url, calls } = await mockRpc(t, forwardingSnapshot())
+  const env = {
+    FIBER_NODES_JSON: JSON.stringify([
+      { name: 'relay-1', rpcUrl: url + '/one', token: testToken },
+      { name: 'relay-2', rpcUrl: url + '/two' },
+    ]),
+    FIBER_CKB_RPC_URL: url + '/ckb',
+  }
+  const { code, result } = await invoke(['check'], '', env)
+  assert.equal(code, 0)
+  assert.equal(result.counts.nodes, 2)
+  assert.ok(calls.some(c => c.path === '/one') && calls.some(c => c.path === '/two') && calls.some(c => c.path === '/ckb'))
+  for (const call of calls) assert.equal(call.auth, call.path === '/one' ? 'Bearer ' + testToken : undefined)
+  const notice = await buildNotification(JSON.stringify(result), { CHECK_EXIT_CODE: String(code), CHECK_OUTCOME: 'success' })
+  assert.equal(notice.alert, false)
+  assert.match(notice.content, /relay-1.*relay-2/)
+  assert.ok(!notice.content.includes(url) && !notice.content.includes(testToken))
+})
+
+test('CI sends the right secret to each of eight nodes in three token groups', async t => {
+  const { url, calls } = await mockRpc(t, { channels: [] })
+  const groups = [1, 1, 1, 1, 2, 2, 3, 3]
+  const { code, result } = await invoke(['check'], '', {
+    FIBER_NODES_JSON: JSON.stringify(groups.map((number, index) => ({
+      name: 'relay-' + index, rpcUrl: url + '/' + index, tokenEnv: 'FIBER_NODE_TOKEN_' + number,
+    }))),
+    FIBER_NODE_TOKEN_1: testToken + '1', FIBER_NODE_TOKEN_2: testToken + '2', FIBER_NODE_TOKEN_3: testToken + '3',
+  })
+  assert.equal(code, 0)
+  assert.equal(result.counts.nodes, 8)
+  assert.equal(new Set(calls.map(c => c.path)).size, 8)
+  for (const c of calls) assert.equal(c.auth, 'Bearer ' + testToken + groups[Number(c.path.slice(1))])
+})
+
+test('CI retains loss evidence and sends an alert even when another node is down', async t => {
+  const { url } = await mockRpc(t)
+  const { code, result } = await invoke(['check'], '', {
+    FIBER_NODES_JSON: JSON.stringify([
+      { name: 'relay-1', rpcUrl: url + '/one' },
+      { name: 'relay-2', rpcUrl: url + '/error', token: testToken },
+    ]),
+    FIBER_CKB_RPC_URL: url + '/ckb',
+  })
+  assert.equal(code, 3)
+  const notice = await buildNotification(JSON.stringify(result), { CHECK_EXIT_CODE: String(code), CHECK_OUTCOME: 'failure' })
+  assert.equal(notice.alert, true)
+  assert.match(notice.content, /<@802020984097734656>/)
+  assert.match(notice.content, /数据不完整/)
+  assert.match(notice.content, /relay-1 · 下游已领，上游已退回/)
+  assert.match(notice.content, /relay-2 · 无法读取节点/)
+  assert.ok(notice.content.includes(paymentHash))
+  assert.match(notice.content, /上游 0x.* → 下游 0x/)
+  assert.ok(!notice.content.includes(url) && !notice.content.includes(testToken))
 })
 
 test('check distinguishes a missing TLC from loss and a missing channel from a complete scan', async t => {

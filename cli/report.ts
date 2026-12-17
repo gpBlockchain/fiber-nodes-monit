@@ -76,7 +76,7 @@ function forceClose({ channel, check, assessment }: ForceCloseRow) {
   }
 }
 
-function result(options: Options, scannedAt: number, failed: number, incomplete: boolean, alert: boolean, data: object) {
+function result<T extends object>(options: Options, scannedAt: number, failed: number, incomplete: boolean, alert: boolean, data: T) {
   const status = failed === options.nodes.length ? 'failed' : failed || incomplete ? 'partial' : 'complete'
   const exitCode = status === 'failed' ? 1 : status === 'partial' ? 3 : alert ? 4 : 0
   return {
