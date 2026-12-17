@@ -1,8 +1,10 @@
 import { callFiberRpc } from './rpc'
+import { detectNetworkByChainHash, resolveNetworkConfig, traceCommitmentSettlement } from './ckb'
+import { traceIssue } from './tlcInspection'
 import type { MonitoredNode } from './storage'
 import {
-  buildMonitoredChannel, pruneTlcFirstSeen, selectTlcChannels,
-  type MonitoredChannel, type TlcMonitorNodeResult, type TlcMonitorScan,
+  buildMonitoredChannel, checkKeyOf, isForceClosePhase, pruneTlcFirstSeen, selectTlcChannels,
+  type MonitoredChannel, type OnchainCheck, type TlcMonitorNodeResult, type TlcMonitorScan,
 } from './tlcMonitor'
 
 type JsonObj = Record<string, unknown>
@@ -63,6 +65,46 @@ export async function runWithConcurrency<T, R>(
       runNext()
     }
   })
+}
+
+type ChainIssue = { node: string; channelId: string; error: string }
+
+export async function checkFunding(channels: MonitoredChannel[], options: {
+  endpoint: (defaultUrl: string) => Parameters<typeof traceCommitmentSettlement>[0]
+  describeError: (error: unknown) => string
+  onRemaining?: (count: number) => void
+}) {
+  const jobs = new Map<string, MonitoredChannel>()
+  const checks: Record<string, OnchainCheck> = {}
+  const issues: ChainIssue[] = []
+  const issue = (c: MonitoredChannel, error: string) => ({ node: c.nodeName, channelId: c.channelId, error })
+  for (const channel of channels) {
+    const key = checkKeyOf(channel)
+    if (!key) issues.push(issue(channel, 'missing chain hash or funding outpoint'))
+    else if (!jobs.has(key)) jobs.set(key, channel)
+  }
+  let remaining = jobs.size
+  options.onRemaining?.(remaining)
+  const results = await runWithConcurrency([...jobs], 4, async ([key, channel]) => {
+    const cfg = resolveNetworkConfig(detectNetworkByChainHash(channel.chainHash ?? ''))
+    try {
+      const knownTx = isForceClosePhase(channel.phase) ? channel.knownCommitmentTxHash : null
+      const report = await traceCommitmentSettlement(options.endpoint(cfg.rpcUrl), cfg.commitmentCodeHash, channel.outpoint!, knownTx)
+      checks[key] = { status: 'done', report, error: null, checkedAt: Date.now() }
+      const problem = traceIssue(report)
+      if (problem === 'incompleteTrace') return issue(channel, 'incomplete settlement trace')
+      if (problem === 'missingTimestamp') return issue(channel, 'missing commitment timestamp')
+      return problem ? issue(channel, problem) : null
+    } catch (err) {
+      const error = options.describeError(err)
+      checks[key] = { status: 'error', report: null, error, checkedAt: Date.now() }
+      return issue(channel, error)
+    } finally {
+      options.onRemaining?.(--remaining)
+    }
+  })
+  for (const result of results) if (result) issues.push(result)
+  return { checks, issues, uniqueOutpoints: jobs.size }
 }
 
 export async function fetchNodeSummary(node: MonitoredNode, rpc = callFiberRpc): Promise<NodeSummary> {

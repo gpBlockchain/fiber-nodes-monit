@@ -216,6 +216,8 @@
 
 .flowMonitor [data-level=ok] { --level: var(--accent); }
 .flowMonitor [data-level=info] { --level: #a4c6f9; }
+.flowMonitor [data-level=review] { --level: #f3d575; }
+.flowMonitor [data-level=incomplete] { --level: #ffa463; }
 .flowMonitor [data-level=warning] { --level: var(--warn); }
 .flowMonitor [data-level=danger] { --level: #ff8096; }
 

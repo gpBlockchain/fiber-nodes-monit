@@ -129,7 +129,7 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
 
 ### 只读 CLI 和共享扫描
 
-`./fiber-monitor check` 与网页的一键巡检共用 `src/lib/tlcInspection.ts`。两端在获取完整的 Fiber 快照和链上结果后调用 `inspectTlcSafety`，按节点汇总危险、警告、数据不完整、待核实和未发现风险。数据完整性独立计算，节点失败不会掩盖另一节点的风险。检查范围包括转发记录引用的通道和没有 TLC 的强关通道。完整检查之外的普通扫描继续沿用原来的筛选与退出码。
+`./fiber-monitor check` 和网页的每轮扫描共用 `checkFunding`、`buildTlcMonitorData` 和 `inspectTlcSafety`。链上请求完成后，`inspectTlcSafety` 统一计算节点结论、覆盖范围、支付风险和待核实项。网页按完整 Payment Hash 取本次巡检中最高的发现级别，未发现问题的支付沿用自身状态。数据完整性独立计算，节点失败不会掩盖另一节点的风险。
 
 巡检在现有支付和强关判定上检查未结 TLC 的对端连接、通道启用配置、转发到期顺序、CKB 出入金额和链上未匹配的 HTLC。转发未匹配但已有出站退款凭据时，保留原始支付记录，不重复提示疑似亏损。节点未返回的历史支付不在巡检范围内。
 
@@ -145,6 +145,8 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
 归档步骤仅接收独立的 32 字节密钥，使用 gzip 和 AES-256-GCM 加密每次快照。文件依次包含版本头、随机 12 字节 nonce、16 字节认证标签和密文。仅上传本次加密文件，保留 30 天。离线 `history` 命令在认证通过后才解压。历史快照不参与当次风险降级。
 
 通知步骤使用 `!cancelled()`，巡检返回非零退出码后仍执行。Node.js 24 直接运行 `cli/discord.ts`，读取并删除原始报告。完整且仅待核实时按节点与原因汇总，不提醒用户。收付不一致优先展示，资金风险、巡检不完整、执行或归档异常均提醒指定用户。
+
+配对转发仅在两端都满足以下条件时判定为 `cooperativeClosed`。两个独立通道均为 `Closed` 且仅带 `COOPERATIVE` 标志，两侧 TLC 均确认移除且两条通道的收发 TLC 锁定余额均为零。本次扫描还须确认两笔 funding 均已由协商关闭交易花费。该结论不推断收款或退款，单侧收付结果仍保留 `unknown`。
 
 跨节点关联仅适用于上游已退款的转发。相邻节点须互认公钥，共享同一链、funding outpoint、通道 ID，且双方已移除的 TLC 的 ID、完整支付哈希、金额、资产和到期时间一致。仅在下一跳有唯一配对的出站超时退款凭据时，标为 `nextHopRefund` 并保留中间通道待核实状态。过期或冲突证据不能降级。强关结算时，双方余额仍在且存在未到期 HTLC 时显示 `awaitingHtlcs`，已到期出站风险和通道状态冲突独立检查。
 
@@ -334,15 +336,15 @@ Node 端的 Fiber JSON-RPC 代理：
 
 入口：顶部导航「🛡 TLC 监控」或 `/?view=tlcMonitor`。首次进入时自动扫描一次，之后点「扫描全部节点」手动扫描，或开启自动重扫。
 
-Dashboard 和 TLC 监控页的「一键巡检 TLC」调用 `runTlcScan(true)`，以 `force` 模式重新核对本次所有关联通道。巡检等待全部链上请求结束，拒绝采用早于本次扫描的缓存作为完整凭据。更换节点、修改自定义链 RPC 或启动新的普通扫描后不再展示旧巡检结论。
+首次扫描、手动扫描、自动重扫和一键巡检均执行相同的全量检查。Dashboard 和 TLC 监控页的「一键巡检 TLC」调用 `runTlcScan(true)`，完成后默认展开逐节点明细。
 
 1. `runTlcScan` 使用 `runWithConcurrency(nodes, 10, …)`，每个节点由 `scanNodeForTlcMonitor` 并行调用 `node_info` 和 `list_channels`（`include_closed: true`），失败的节点单独记录、不影响其他节点
-2. 每个 channel 经 `buildMonitoredChannel` 归类。存在关联对端时，每节点调用一次 `list_peers`，公钥忽略十六进制大小写和前缀，旧版 `peer_id` 精确匹配。连接列表不全或失败时，无法核实的对端保留 `null` 并记录 `peerError`。全部完成后写入 `tlcScan`，并调用 `pruneTlcFirstSeen`。手动检查单笔或全部通道时也核对普通通道的 funding，存活时不查询未广播的 commitment 哈希
-3. 扫描结束后对 `forceClosing` / `settling` 阶段的 channel，以及转发两端唯一匹配的 `settled` channel，以 `auto` 模式调用 `runTlcOnchainChecks`：
+2. 每个 channel 经 `buildMonitoredChannel` 归类。存在关联对端时，每节点调用一次 `list_peers`，公钥忽略十六进制大小写和前缀，旧版 `peer_id` 精确匹配。连接列表不全或失败时，无法核实的对端保留 `null` 并记录 `peerError`。扫描节点后调用 `pruneTlcFirstSeen`。
+3. `runTlcOnchainChecks` 通过 `src/lib/monitorScan.ts` 的 `checkFunding` 核对扫描选中的所有强关、TLC 及转发关联通道。
    - 按 `chain_hash` 判断网络（`detectNetworkByChainHash` + `resolveNetworkConfig`），自定义链使用页面上填写的 CKB RPC URL
-   - `runWithConcurrency(jobs, 4, …)` 调用 `traceCommitmentSettlement`，结果按 `chain_hash|funding outpoint` 存入 `tlcChecks`；失败时保留上一次的报告供重试，标出错误，支付视图不采用失败检查中的旧报告确认收付
-   - 三种模式：`auto` 跳过已有最终结果（`settled` / `revoked` / `cooperative`）以及 `ONCHAIN_RECHECK_MS`（5 分钟）内检查过的 channel；`refresh`（「检查全部链上状态」）只跳过已有最终结果的；`force`（行内「检查 / 重新检查」）总是重新追踪
-   - `tlcInFlightRef` 防止同一 channel 被并发重复检查
+   - `runWithConcurrency(jobs, 4, …)` 调用 `traceCommitmentSettlement`，按链和 funding outpoint 去重。每轮从头查询，失败时记录本次错误，整批完成后更新 `tlcScan` 和 `tlcChecks`。
+   - 「检查全部链上状态」和单笔、单通道重查会使用当前 Fiber 快照，替换所选通道的链上结果。普通通道的 funding 仍存活时不查询未广播的 commitment 哈希。
+   - `tlcScanRunningRef` 和 `tlcInFlightRef` 防止检查批次重叠，`tlcCheckingCount` 显示剩余的链上查询数量。
 4. `tlcData = buildTlcMonitorData(tlcScan, tlcChecks, tlcNow, 安全窗口)`；`tlcNow` 在扫描、检查完成时以及每 30 秒更新，渲染期间不直接调用 `Date.now()`
 5. 告警：`counts.danger > 0` 时 `document.title` 前加 `(N) ⚠`；导航按钮显示 `counts.attention`（按 Payment Hash 去重的危险和警告组、独立告警的强制关闭 channel、扫描失败的节点）。TLC 明细的级别和数量仍按单条 TLC 计算
 6. 自动重扫：`tlcSettings.autoRescanMinutes` 大于 0 时立即扫描一次，然后用 `useInterval` 定时扫描；默认关闭
@@ -360,7 +362,7 @@ Dashboard 和 TLC 监控页的「一键巡检 TLC」调用 `runTlcScan(true)`，
    - 如需接入生产环境，可在 `rpcProxy.ts` 之前增加反向代理层做额外认证
    - 建议在代理层限制可调用的 JSON-RPC 方法名单
 4. 调整 TLC 监控判定：
-   - 阈值常量集中在 `src/lib/tlcMonitor.ts` 顶部（`DEFAULT_SAFETY_WINDOW_MINUTES`、`WARNING_LEAD_MS`、`LONG_PENDING_MS`、`CLAIM_GRACE_MS`、`ONCHAIN_RECHECK_MS`、`AUTO_RESCAN_OPTIONS`）
+   - 阈值常量集中在 `src/lib/tlcMonitor.ts` 顶部（`DEFAULT_SAFETY_WINDOW_MINUTES`、`WARNING_LEAD_MS`、`LONG_PENDING_MS`、`CLAIM_GRACE_MS`、`AUTO_RESCAN_OPTIONS`）
    - 默认安全窗口 160 分钟来自 Fiber v0.10.1：出站 TLC 在 `expiry < now + tlc_expiry_delay` 时触发强制关闭，`tlc_expiry_delay` 为 commitment delay 的 2/3（默认 delay 1 epoch ≈ 4h）。`list_channels` 不返回 commitment delay，如节点改过该配置需要同步调整安全窗口
    - Fiber 升级后如状态名或 flag 有变化，需同步修改 `getChannelPhase` / `getForceCloseInitiator`
 
