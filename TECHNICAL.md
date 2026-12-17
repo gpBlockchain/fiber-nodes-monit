@@ -148,7 +148,11 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
 
 配对转发仅在两端都满足以下条件时判定为 `cooperativeClosed`。两个独立通道均为 `Closed` 且仅带 `COOPERATIVE` 标志，两侧 TLC 均确认移除且两条通道的收发 TLC 锁定余额均为零。本次扫描还须确认两笔 funding 均已由协商关闭交易花费。该结论不推断收款或退款，单侧收付结果仍保留 `unknown`。
 
-跨节点关联仅适用于上游已退款的转发。相邻节点须互认公钥，共享同一链、funding outpoint、通道 ID，且双方已移除的 TLC 的 ID、完整支付哈希、金额、资产和到期时间一致。仅在下一跳有唯一配对的出站超时退款凭据时，标为 `nextHopRefund` 并保留中间通道待核实状态。过期或冲突证据不能降级。强关结算时，双方余额仍在且存在未到期 HTLC 时显示 `awaitingHtlcs`，已到期出站风险和通道状态冲突独立检查。
+中间 TLC 已清理时，`clearedForwardCandidates` 在同一链上按中间通道的 funding outpoint 和规范化 TLC ID 汇总引用。仅接受两个不同节点上唯一的入站和出站引用，完整支付哈希及中间通道 ID 必须一致。三条通道必须是不同的 CKB 通道，入站金额不得小于出站且到期更晚。入站须确认移除，上游和中间通道均为 `ChannelReady` 且双向锁定余额为零，中间双方均未返回任何 TLC。
+
+两个节点须互认公钥且通道数据完整。`confirmClearedForward` 要求本轮上游和中间 funding 均存活，末端强关已结算且有唯一的超时退款凭据。上一跳标为 `forwardingEnded`，通过 `nextHopRefund` 引用末端交易。末端标为 `outboundRefund`。保留原始 TLC 和单侧收付结果，其他转发及独立告警仍单独判定。
+
+上游已退款且中间 TLC 仍可见时，按以下规则关联跨节点凭据。相邻节点须互认公钥，共享同一链、funding outpoint、通道 ID，且双方已移除的 TLC 的 ID、完整支付哈希、金额、资产和到期时间一致。仅在下一跳有唯一配对的出站超时退款凭据时，标为 `nextHopRefund` 并保留中间通道待核实状态。过期或冲突证据不能降级。强关结算时，双方余额仍在且存在未到期 HTLC 时显示 `awaitingHtlcs`，已到期出站风险和通道状态冲突独立检查。
 
 消息使用网页的中文判定文本。发送前过滤节点名、校验哈希和通道 ID，只引用允许的 RPC 错误类别。[Discord Webhook](https://docs.discord.com/developers/resources/webhook#execute-webhook) 使用 `wait=true` 等待确认，正常摘要禁用所有提醒，异常时通过 [allowed_mentions](https://docs.discord.com/developers/resources/message#allowed-mentions-object) 只允许目标用户。遇到 HTTP 429 且服务端要求等待不超过 30 秒时重试一次。
 

@@ -687,6 +687,97 @@ test('an exact shared transfer with a downstream timeout is a review, never a lo
     { node: 'next', channelId: 'down', txHash: 'outbound-receipt' })
 })
 
+function clearedMiddle() {
+  const p = twoRelays()
+  const first = p.channels[0]
+  first.phase = 'offchain'
+  first.stateName = 'ChannelReady'
+  first.initiator = null
+  first.tlcs[0].progress = 'removed'
+  first.tlcs[0].code = 'RemoveAckConfirmed'
+  p.end.tlcs[0].forwardingTlcId = '0x04'
+  p.end.tlcs[0].code = 'RemoteRemoved'
+  p.end.tlcs[0].progress = 'removing'
+  p.incoming.tlcs = []
+  p.out.tlcs = []
+  for (const channel of [first, p.incoming, p.out]) {
+    channel.offeredTlcBalance = '0x0'
+    channel.receivedTlcBalance = '0'
+  }
+  p.checks[checkKeyOf(first)!] = structuredClone(p.checks[checkKeyOf(p.out)!])
+  return { ...p, first }
+}
+
+test('a unique cleared intermediate TLC and a final timeout end forwarding without inventing a local refund', () => {
+  const p = clearedMiddle()
+  assert.deepEqual(autoOnchainChannels(p.channels), p.channels)
+  const { data, route, inspection } = p.read()
+  assert.equal(data.tlcRows.length, 2)
+  assert.equal(data.counts.tlcOpen, 0)
+  assert.equal(data.payments[0].severity, 'ok')
+  assert.deepEqual(data.payments[0].routes.map(r => r.verdict), ['forwardingEnded', 'outboundRefund'])
+  assert.equal(route.outbound, null)
+  assert.equal(route.first.assessment.forwarding?.outcome, 'forwardingEnded')
+  assert.equal(settlementOutcome(route.first), 'unknown')
+  assert.equal(route.first.assessment.settledTxHash, null)
+  assert.deepEqual(route.nextHopRefund, { node: 'next', channelId: 'down', txHash: 'outbound-receipt' })
+  assert.equal(inspection.verdict, 'clear')
+  assert.equal(inspection.counts.findings, 0)
+  assert.equal(inspection.paymentLevels.size, 0)
+})
+
+test('missing or conflicting links, balances, or chain evidence keep cleared forwards under review', () => {
+  type Case = ReturnType<typeof clearedMiddle>
+  const changes: ((p: Case) => void)[] = [
+    p => { p.first.tlcs[0].progress = 'removing' },
+    p => { Object.assign(p.nodes[0], { incompleteChannels: 1 }) },
+    p => { p.first.tlcs[0].id = '' },
+    p => { p.first.receivedTlcBalance = '0x1' },
+    p => { p.first.tlcs[0].amount = '1' },
+    p => { p.first.tlcs[0].expiryMs = p.end.tlcs[0].expiryMs },
+    p => { p.first.tlcs[0].forwardingTlcId = null },
+    p => { p.end.tlcs[0].forwardingTlcId = '5' },
+    p => { p.end.tlcs[0].paymentHash = closeHash },
+    p => { p.out.peer = '02cc' },
+    p => { p.incoming.peer = null },
+    p => { p.incoming.offeredTlcBalance = null },
+    p => { p.out.receivedTlcBalance = '0x1' },
+    p => { p.out.phase = 'stale' },
+    p => { p.incoming.tlcs.push({ ...p.first.tlcs[0], id: '4', paymentHash: fundingHash }) },
+    p => { p.out.outpoint!.index++ },
+    p => { p.end.chainHash = 'other' },
+    p => { p.end.isUdt = true },
+    p => { p.channels.push(structuredClone(p.incoming)) },
+    p => { p.first.tlcs.push({ ...p.first.tlcs[0], id: '8', paymentHash: fundingHash }) },
+    p => { p.end.tlcs.push({ ...p.end.tlcs[0], id: '9' }) },
+    p => { delete p.checks[checkKeyOf(p.end)!] },
+    p => { p.checks[checkKeyOf(p.first)!].checkedAt-- },
+    p => { p.checks[checkKeyOf(p.out)!].status = 'error' },
+    p => { p.checks[checkKeyOf(p.out)!].report!.status = 'settled' },
+    p => { p.checks[checkKeyOf(p.end)!].checkedAt-- },
+    p => { p.checks[checkKeyOf(p.end)!].report!.truncated = true },
+    p => { p.checks[checkKeyOf(p.end)!].report!.commitmentTxStatus = 'pending' },
+    p => { p.checks[checkKeyOf(p.end)!].report!.steps[0].unlocks = [] },
+  ]
+  for (const change of changes) {
+    const p = clearedMiddle()
+    change(p)
+    const { data, inspection } = p.read()
+    assert.ok(data.payments.every(group => group.routes.every(r => r.verdict !== 'forwardingEnded')), change.toString())
+    assert.notEqual(inspection.verdict, 'clear', change.toString())
+  }
+})
+
+test('a downstream preimage with a missing intermediate TLC still flags paid-unverified risk', () => {
+  const p = clearedMiddle()
+  p.checks[checkKeyOf(p.end)!].report!.steps[0].unlocks[0].kind = 'htlcPreimage'
+  const { data, inspection } = p.read()
+  assert.equal(data.payments[0].routes[0].verdict, 'paidUnverified')
+  assert.equal(inspection.verdict, 'warning')
+  assert.equal(inspection.counts.paidAtRisk, 1)
+  assert.equal(inspection.paymentLevels.get(data.payments[0].hash), 'warning')
+})
+
 test('a shared hash cannot suppress a warning for a different, stale, active or ambiguous transfer', () => {
   for (const change of [
     (p: ReturnType<typeof twoRelays>) => { p.incoming.tlcs[0].amount = '0x99' },

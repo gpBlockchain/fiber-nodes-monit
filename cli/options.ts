@@ -28,8 +28,8 @@ Scan options:
   --hash HASH         Same scope as payment HASH
   --filter FILTER     tlc groups: ${paymentFilters.join(', ')}
   --onchain MODE      auto (default), all or off. Auto uses public mainnet/testnet
-                      CKB RPCs for relevant force closes and paired removals
-                      on cooperatively closed channels. All or an exact hash
+                      CKB RPCs for relevant force closes, paired cooperative
+                      closes and cleared relay links. All or an exact hash
                       checks funding for all payment channels in scope.
                       Use off for Fiber-only scans.
   --ckb-rpc URL       Override CKB RPC for one chain. Required for custom chains.

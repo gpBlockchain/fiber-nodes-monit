@@ -249,10 +249,13 @@ const zh = {
     confirmed: '已提交', removing: '移除中', removed: '已移除', unknownResult: '收付结果未知',
     removalConfirmed: '移除已确认', cooperativeClose: '协商关闭已确认', closeTx: '关闭交易',
     completedNote: '两端 TLC 均已移除，通道已协商关闭，无锁定余额。RPC 未提供支付成功或失败的原因。',
+    middleTlc: '中间通道 TLC', noLockedTlc: '双方均无锁定余额',
+    clearedNote: '两端转发记录指向同一条 TLC，双方均已不再返回该记录。退款交易只证明末端退款，中间通道的历史收付结果未知。',
     claim: '可领取', copied: '已复制', possibleLoss: '疑似亏损', verifyIncome: '核对上游收款',
     verdict: {
       mismatch: '下游已领，上游已退回', paidUnverified: '下游已领，上游收款待核实', upstreamRefund: '上游已退回，下游待核实',
       nextHopRefund: '上游和下一跳均已退款，中间通道收付待核实',
+      forwardingEnded: '下游已退款，转发已结束',
       cooperativeClosed: '已处理完成',
       bothClaimed: '两端均已领取', bothRefunded: '两端均已退回', outboundRefund: '出站已退回本方',
       received: '本方已收，下游待核实', pending: '转发中', unverified: '收付结果待核实', outboundRemoved: '出站已移除，入站未结',
@@ -324,6 +327,7 @@ const zh = {
   tlcClaimableSince: (duration: string) => `已可领取 ${duration}`,
   tlcForwarding: '转发',
   tlcForwardingResults: {
+    forwardingEnded: '转发已结束，下一跳已收到链上超时退款',
     paid: '出站已付款：下游凭原像在链上领取',
     refunded: '出站已超时退回本方，下游未领取这笔',
     locked: '出站 HTLC 仍锁在链上，尚未结算',
@@ -667,10 +671,13 @@ const en: typeof zh = {
     confirmed: 'Committed', removing: 'Removing', removed: 'Removed', unknownResult: 'Outcome unknown',
     removalConfirmed: 'Removal confirmed', cooperativeClose: 'Cooperative close confirmed', closeTx: 'Closing transaction',
     completedNote: 'Both TLCs were removed and both channels closed cooperatively with no locked balance. The RPC does not distinguish fulfillment from failure.',
+    middleTlc: 'Intermediate TLC', noLockedTlc: 'No TLC balance locked on either side',
+    clearedNote: 'Both forwarding records reference the same TLC, which neither peer lists anymore. The timeout proves the final refund only. The intermediate transfer outcome is unknown.',
     claim: 'Claimable', copied: 'Copied', possibleLoss: 'Possible loss', verifyIncome: 'Verify upstream receipt',
     verdict: {
       mismatch: 'Paid out, upstream refunded', paidUnverified: 'Paid out, verify receipt', upstreamRefund: 'Upstream refunded, verify payout',
       nextHopRefund: 'Upstream and next hop refunded, verify intermediate transfer',
+      forwardingEnded: 'Downstream refunded, forwarding complete',
       cooperativeClosed: 'Processing complete',
       bothClaimed: 'Both sides claimed', bothRefunded: 'Both sides refunded', outboundRefund: 'Outbound refunded to us',
       received: 'Received, verify payout', pending: 'Forwarding', unverified: 'Verify outcome', outboundRemoved: 'Outbound removed, inbound open',
@@ -743,6 +750,7 @@ const en: typeof zh = {
   tlcClaimableSince: (duration: string) => `claimable for ${duration}`,
   tlcForwarding: 'Forwarding',
   tlcForwardingResults: {
+    forwardingEnded: 'Forwarding complete. The next relay received an on-chain timeout refund',
     paid: 'Outbound paid: the next hop claimed on-chain with the preimage',
     refunded: 'Outbound refunded to us after timeout; the next hop did not claim this TLC',
     locked: 'The outbound HTLC is still locked on-chain',
