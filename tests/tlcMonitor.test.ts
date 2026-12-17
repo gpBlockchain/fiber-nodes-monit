@@ -4,7 +4,7 @@ import type { CommitmentSettlementReport } from '../src/lib/ckb'
 import { inspectTlcSafety } from '../src/lib/tlcInspection'
 import {
   CLAIM_GRACE_MS, WARNING_LEAD_MS, assessForceClose, assessTlc, autoOnchainChannels, buildMonitoredChannel,
-  buildTlcMonitorData, checkKeyOf, selectTlcChannels, type OnchainCheck,
+  buildTlcMonitorData, checkKeyOf, selectTlcChannels, settlementOutcome, type OnchainCheck,
 } from '../src/lib/tlcMonitor'
 
 const now = 1_800_000_000_000
@@ -152,6 +152,79 @@ function forwardingPair() {
   const assessment = (chainCheck?: OnchainCheck) => read(chainCheck).tlcRows.find(r => r.channel === inbound)!.assessment
   return { inbound, outbound, channels, htlc, report, read, assessment }
 }
+
+function cooperativePair() {
+  const { inbound, outbound, channels, report } = forwardingPair()
+  const checks: Record<string, OnchainCheck> = {}
+  for (const channel of channels) {
+    channel.phase = 'closed'
+    channel.stateName = 'Closed'
+    channel.stateFlags = ['COOPERATIVE']
+    channel.initiator = null
+    channel.offeredTlcBalance = '0x0'
+    channel.receivedTlcBalance = '0'
+    channel.peerConnected = false
+    channel.tlcs[0].progress = 'removed'
+    channel.tlcs[0].code = 'RemoveAckConfirmed'
+    checks[checkKeyOf(channel)!] = check({
+      ...report, status: 'cooperative', steps: [],
+      commitmentTxHash: '0x' + (channel === inbound ? '33' : '44').repeat(32),
+    })
+  }
+  const nodes = [{ nodeId: 'observer', nodeName: 'observer', ok: true, error: null, channelCount: 2, chainHash: 'chain' }]
+  const scan = { scannedAt: now, nodes, channels }
+  function read() {
+    const data = buildTlcMonitorData(scan, checks, now, windowMs)
+    return { group: data.payments[0], inspection: inspectTlcSafety(scan, checks, data) }
+  }
+  return { inbound, outbound, channels, checks, read }
+}
+
+test('confirmed cooperative closes finish the transfer without asserting fulfillment or refund', () => {
+  const { channels, read } = cooperativePair()
+  assert.deepEqual(autoOnchainChannels(channels), channels)
+  const { group, inspection } = read()
+  assert.equal(group.routes[0].verdict, 'cooperativeClosed')
+  assert.equal(group.severity, 'ok')
+  assert.deepEqual(group.rows.map(settlementOutcome), ['unknown', 'unknown'])
+  assert.equal(inspection.verdict, 'clear')
+  assert.equal(inspection.complete, true)
+  assert.equal(inspection.counts.checkedChannels, 2)
+  assert.equal(inspection.counts.openTlcs, 0)
+  assert.equal(inspection.counts.findings, 0)
+  assert.equal(inspection.paymentLevels.size, 0)
+})
+
+test('completion needs two matching removals, zero balances and fresh, independent cooperative closes', () => {
+  type Pair = ReturnType<typeof cooperativePair>
+  const mutations: ((p: Pair, c: OnchainCheck) => void)[] = [
+    p => { p.inbound.tlcs[0].progress = 'removing' },
+    p => { p.outbound.tlcs[0].progress = 'active' },
+    p => { p.outbound.tlcs[0].forwardingTlcId = '3' },
+    p => { p.outbound.offeredTlcBalance = '0x1' },
+    p => { p.inbound.receivedTlcBalance = null },
+    p => { p.inbound.phase = 'offchain' },
+    p => { p.outbound.stateFlags = [] },
+    p => { p.inbound.stateFlags.push('WAITING_ONCHAIN_SETTLEMENT') },
+    p => { p.outbound.outpoint = p.inbound.outpoint },
+    p => { delete p.checks[checkKeyOf(p.inbound)!] },
+    (_, c) => { c.checkedAt-- },
+    (_, c) => { c.status = 'error' },
+    (_, c) => { c.report!.status = 'settled' },
+    (_, c) => { c.report!.status = 'fundingLive' },
+    (_, c) => { c.report!.commitmentTxStatus = 'pending' },
+    (_, c) => { c.report!.commitmentTxHash = null },
+    (_, c) => { c.report!.truncated = true },
+  ]
+  for (const mutate of mutations) {
+    const p = cooperativePair()
+    mutate(p, p.checks[checkKeyOf(p.outbound)!])
+    const { group, inspection } = p.read()
+    assert.ok(group.routes.every(route => route.verdict !== 'cooperativeClosed'), mutate.toString())
+    assert.notEqual(inspection.verdict, 'clear', mutate.toString())
+    assert.equal(inspection.paymentLevels.get(group.hash), 'review', mutate.toString())
+  }
+})
 
 test('forwarded inbound: verify the outgoing leg, track even a final channel, and keep the incoming TLC open', () => {
   const { outbound, channels, htlc, report, read, assessment } = forwardingPair()
@@ -410,6 +483,30 @@ test('one hash compares two independent receipts, including when no TLC is left 
   }
 })
 
+test('a completed cooperative pair cannot mask another relay losing funds on the same hash', () => {
+  const pair = cooperativePair()
+  const other = settledForward('htlcTimeout', 'htlcPreimage')
+  const checks = { ...pair.checks }
+  for (const channel of other.channels) {
+    const evidence = other.checks[checkKeyOf(channel)!]
+    channel.nodeId = channel.nodeName = 'other'
+    channel.outpoint!.index++
+    checks[checkKeyOf(channel)!] = evidence
+    pair.channels.push(channel)
+  }
+  const nodes = ['observer', 'other'].map(nodeId => ({
+    nodeId, nodeName: nodeId, ok: true, error: null, channelCount: 2, chainHash: 'chain',
+  }))
+  const scan = { nodes, channels: pair.channels, scannedAt: now }
+  const data = buildTlcMonitorData(scan, checks, now, windowMs)
+  const inspection = inspectTlcSafety(scan, checks, data)
+  assert.deepEqual(data.payments[0].routes.map(r => r.verdict), ['mismatch', 'cooperativeClosed'])
+  assert.equal(inspection.paymentLevels.get(data.payments[0].hash), 'danger')
+  assert.equal(inspection.counts.possibleLoss, 1)
+  assert.equal(inspection.counts.paidAtRisk, 1)
+  assert.equal(inspection.counts.findings, 1)
+})
+
 test('a paid downstream leg needs its own upstream proof, even with a removal or an old report', () => {
   for (const change of [
     (p: ReturnType<typeof settledForward>) => { p.htlc.offered = true },
@@ -585,6 +682,7 @@ test('an exact shared transfer with a downstream timeout is a review, never a lo
   assert.equal(data.payments[0].severity, 'info')
   assert.equal(route.outbound?.assessment.settledTxHash, null)
   assert.equal(inspection.verdict, 'review')
+  assert.equal(inspection.paymentLevels.get(data.payments[0].hash), 'review')
   assert.deepEqual(inspection.nodes[0].findings[0].nextHopRefund,
     { node: 'next', channelId: 'down', txHash: 'outbound-receipt' })
 })

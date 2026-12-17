@@ -31,7 +31,7 @@
   - 输入 Channel Outpoint（_tx_hash:index_ 形式或片段），对所有节点执行 `list_channels`（`include_closed: true`）并匹配 `channel_outpoint`（**支持部分匹配**）
   - 并发与进度条行为与 Payment Hash 扫描一致（默认并发 10）
 - TLC 监控视图（🛡 TLC 监控）：
-  - 从 Dashboard 或 TLC 监控页点 **一键巡检 TLC**。系统重新读取所有已配置节点，检查相关通道的 funding 和强关结算，按节点列出结果。点「定位支付」可以查看上下游通道和凭据。普通扫描和自动重扫只自动核对部分强关通道
+  - 首次进入 TLC 监控、扫描全部节点、自动重扫和 **一键巡检 TLC** 都按 CI 的范围重新检查链上状态。顶部摘要显示节点、通道、未结 TLC、Payment Hash、已付未收风险和疑似亏损数。点「展开巡检明细」可查看每个节点的结论，点「定位支付」可查看上下游通道和凭据。一键巡检会直接展开明细
   - 对所有节点并发（默认 10）调用 `node_info` 和 `list_channels`（`include_closed: true`），保留有 TLC、被转发记录引用或处于强制关闭阶段的通道（`ShuttingDown` + `WAITING_COMMITMENT_CONFIRMATION`，或 `Closed` + `UNCOOPERATIVE_*`）
   - 默认打开 **Payment Hash** 面板，也可访问 [本地 TLC 监控](http://127.0.0.1:4173/?view=tlcMonitor)。按完整哈希聚合，支持搜索支付哈希、通道 ID、节点名或对端公钥片段。每条转发从左到右显示「从上游收款 → 本节点 → 向下游付款」，同时列出两侧金额、链下进度、链上结果和剩余时间。到期间隔是上游到期时间减去下游到期时间
   - 两侧常显可复制的通道 ID、Fiber 状态、对端连接情况。就绪通道另列启用配置，强关通道标出发起方。对端连接按 `list_peers` 核对，查询失败时标为未知。即使对端在线、配置启用，`Closed` 通道也已经关闭。若一侧 TLC 消失，按同一节点、同一链上的 `forwarding_channel_id` 查找该通道，保留缺失提示。展开凭据可以核对状态标志、余额、出站和入站 TLC 锁定金额以及 funding outpoint
@@ -40,7 +40,7 @@
   - TLC 明细表：逐条列出 TLC 所在节点、channel、方向、状态、金额、过期时间，标出它当前在链下还是链上（链下 · 通道正常 / 协商关闭中 / Stale，链上 · 等待 commitment 上链 / 结算中 / 已结算）以及判断原因；按「危险 / 警告 / 提示 / 正常」排序，可按需关注 / 未结 / 链下 / 链上 / 全部筛选
   - 节点已处理移除的 TLC（如出站 `RemoteRemoved`）可在「全部」查看，不因过期计入「未结」或「需关注」。通道仍在链上结算不等于这笔 TLC 待退款；若链上仍锁有匹配的 HTLC 或已有领取交易，则按链上记录判断
   - 强制关闭表：通过 CKB RPC 从 funding outpoint 开始追踪 commitment 交易和之后的每一笔结算交易，展示发起方、commitment 交易与上链时间、可领取时间（commitment 上链时间 + delay）、每一步解锁了什么（HTLC preimage 领取 / 超时退回、本方 / 对方余额），以及仍锁在链上的余额、HTLC 和 capacity
-  - 扫描完成后自动检查仍在进行中的强关通道，以及已唯一配对、被节点标为结算完毕的入站和出站强关通道（同一 channel 5 分钟内不重复检查，已有最终结果的不再检查）；也可以单条「检查 / 重新检查」或「检查全部链上状态」。「追踪」会跳转到 Commitment Lock 视图并预填 funding 交易
+  - 每轮扫描都会重新核对全部强关通道、TLC 所在通道和转发引用的通道。同一条链上的相同 funding outpoint 每轮只追踪一次。点「核对本笔链上状态」或「检查全部链上状态」可基于当前节点快照重新查询链上凭据。「追踪」会跳转到 Commitment Lock 视图并预填 funding 交易
   - 告警按当前节点判断。出站 TLC 由本方出资，链下已过期或进入安全窗口（默认 160 分钟）为危险，提前 60 分钟预警；链上已过期且经过 delay 仍未结算为警告，超过窗口为危险。入站由对方出资，仅因临期或过期显示提示，不等于已解决；涉及转发时，按本节点的转发通道、TLC 编号和支付哈希自动核对出站记录。能唯一匹配链上原像领取或超时退回时直接显示结论、出站金额和交易；仅标记移除、记录缺失或归属有歧义时标明结果未知。出站退款不等于入站已结。方向未知保留原告警等级，commitment 丢失、通道 Stale 等告警独立判断
   - 强关余额按实际广播方区分：对方强关时，witness 的 `0xFF` 领取本方余额、`0xFE` 领取对方余额；本方强关时相反。超过领取宽限期（60 分钟）后，仅对方余额尚存不计入「本方余额超时未领取」。只有解析到相应余额的领取记录才标注「已领取」，余额为零本身不是领取证明
   - 安全窗口可调；自动重扫默认关闭，可选每 1 / 5 / 15 分钟。两项设置保存在 `localStorage`（键名 `fiber-nodes-monits:tlcMonitor`）
@@ -217,6 +217,8 @@ Agent 先读 `status` 判断本次数据是否完整，再读 `verdict` 和 `nod
 
 默认只有 `status=complete` 且 `verdict=clear` 时 `check` 返回 0。CI 使用 `./fiber-monitor check --fail-on warning --evidence`，完整且仅有待核实项时也返回 0，同时保留 `verdict=review`。可单独用 `--evidence` 附带完整支付和强关明细，与 `--summary` 互斥。巡检始终核对全部相关通道。如需复查当前状态，运行 `./fiber-monitor payment "$HASH" --config nodes.local`。
 
+网页与 CI 共用巡检规则和统计。网页读取浏览器中配置的节点，CI 读取 GitHub Actions 配置。对照时请使用相同的节点列表和安全窗口（默认 160 分钟）。两次扫描之间的节点变化、链上确认和 RPC 可用性也会影响结果。
+
 ### 巡检与单笔核对
 
 1. 运行 `./fiber-monitor tlc --config nodes.local --summary`，先检查 `status`、`nodeErrors`、`peerErrors` 和 `onchain.issues`。汇总中 `counts.paidAtRisk` 是已付未收风险组数，其中 `counts.possibleLoss` 是发现两端收付不一致的组数。
@@ -246,13 +248,15 @@ Agent 先读 `status` 判断本次数据是否完整，再读 `verdict` 和 `nod
 | `paidUnverified` | 下游已领取，尚无唯一的上游收款凭据 |
 | `bothClaimed` / `bothRefunded` | 两端均已领取或均已超时退回 |
 | `outboundRefund` | 出站款项已退回本方 |
+| `nextHopRefund` | 上游和下一跳均有退款凭据，中间通道收付仍待核实 |
+| `cooperativeClosed` | 已处理完成。唯一配对的两侧 TLC 均为 `RemoveAckConfirmed`，两条通道的收发 TLC 锁定余额均为零，且 Fiber 和本次链上查询均确认协商关闭。该项不进入待核实列表 |
 | `unverified` / `unmatched` / `outboundRemoved` | 缺少收付凭据、无法唯一配对或出站已移除而入站未结 |
 
-链下移除、通道关闭、记录已清理都不足以确认实际损益。每次调用独立，不保留网页的首次观测时间和链上缓存，无法从一次扫描判断某条 TLC 已经挂起多久。
+“已处理完成”仅描述 TLC 处理进度。缺少原像领取或超时退款凭据时，单侧 `onchain.outcome` 仍为 `unknown`，无法据此判断支付成功、失败或实际损益。每次 CLI 调用独立，无法从一次扫描判断某条 TLC 已经挂起多久。
 
 ### 链上检查与退出码
 
-`--onchain auto` 默认检查进行中的强关通道和唯一匹配的已结束转发通道。精确哈希查询还会检查两端的 funding cell。`tlc --onchain all` 覆盖全部强关通道、所有 TLC 所在通道以及它们引用的转发通道。`force-close --onchain all` 仅核对强关通道。`--onchain off` 只读取 Fiber，此时已付未收风险为零也无法排除链上风险。主网和测试网默认使用内置公共 CKB RPC，会发送追踪所需的交易哈希、outpoint 和锁脚本。自定义链或需要指定单链 RPC 时传入 `--ckb-rpc URL`。默认每个 RPC 10 秒超时，可用 `--timeout-ms` 调整。安全窗口默认为 160 分钟，可用 `--window-minutes` 调整。
+`--onchain auto` 默认检查进行中的强关通道、唯一配对转发中已结算的强关通道，以及满足移除确认和零锁定余额条件的协商关闭通道。精确哈希查询还会检查两端的 funding cell。`tlc --onchain all` 覆盖全部强关通道、所有 TLC 所在通道以及它们引用的转发通道。`force-close --onchain all` 仅核对强关通道。`--onchain off` 只读取 Fiber，此时已付未收风险为零也无法排除链上风险。主网和测试网默认使用内置公共 CKB RPC，会发送追踪所需的交易哈希、outpoint 和锁脚本。自定义链或需要指定单链 RPC 时传入 `--ckb-rpc URL`。默认每个 RPC 10 秒超时，可用 `--timeout-ms` 调整。安全窗口默认为 160 分钟，可用 `--window-minutes` 调整。
 
 除帮助外，正常执行向标准输出写入一份 `schemaVersion: 1` 的 JSON。默认单行，`--pretty` 可缩进。参数或配置错误向标准错误输出 JSON。Agent 应同时读取退出码和输出，部分失败时仍有可用数据。
 
@@ -380,5 +384,5 @@ TLC 监控通过只读的 `node_info`、`list_channels` 和 `list_peers` 核对�
   - 检查网络连通性（本机到节点端口是否可达）
   - 检查是否有防火墙 / 安全组阻断请求
 - TLC 监控里强制关闭 channel 显示「未检查链上」或「链上检查失败」：
-  - Fiber 状态为 `Closed` + `UNCOOPERATIVE_*`（没有 `WAITING_ONCHAIN_SETTLEMENT`）的 channel 不会自动检查，可点该行的「检查」
+  - 确认本轮扫描已结束，并检查节点是否返回有效的链标识和 funding outpoint。点击「重新检查」获取最新链上凭据
   - 检查失败时，确认本机能访问对应的 CKB RPC；自定义链需先在页面上填写 CKB RPC URL

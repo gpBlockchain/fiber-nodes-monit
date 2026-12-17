@@ -4,6 +4,7 @@ import { copyToClipboard } from '../lib/clipboard'
 import { shorten } from '../lib/format'
 import { useT, type Translations } from '../lib/i18n'
 import type { InspectionFinding, TlcInspection } from '../lib/tlcInspection'
+import { summarizeInspection } from '../lib/inspectionSummary'
 import {
   checkKeyOf, formatDurationShort, isAttention, isForceClosePhase, isOnchainTlcPhase,
   matchesPaymentFilter, paymentFilters, settlementOutcome, type PaymentFilter,
@@ -12,7 +13,7 @@ import {
 import './PaymentFlows.css'
 
 type FlowActions = {
-  onCheck: (channels: MonitoredChannel[], mode: 'force') => void
+  onCheck: (channels: MonitoredChannel[]) => void
   onTrace: (channel: MonitoredChannel) => void
 }
 
@@ -54,7 +55,6 @@ function chainLabel(row: TlcRow, t: Translations): string {
   if (outcome !== 'unknown') return t.flow[outcome]
   if (assessment.reasons.includes('commitmentMissing')) return t.fcResultLabels.commitmentMissing
   if (assessment.reasons.includes('notInCommitment')) return t.tlcReasonLabels.notInCommitment
-  if (check?.status === 'checking') return t.fcChecking
   if (!check?.report) return channelChainLabel(channel, check, t)
   switch (check.report.status) {
     case 'settling': return assessment.reasons.includes('awaitingDelay') ? t.fcResultLabels.awaitingDelay : t.fcResultLabels.awaitingSettlement
@@ -65,13 +65,14 @@ function chainLabel(row: TlcRow, t: Translations): string {
 
 function channelChainLabel(channel: MonitoredChannel, check: OnchainCheck | null, t: Translations): string {
   if (check?.status === 'error') return t.fcResultLabels.checkFailed
-  if (check?.status === 'checking') return t.fcChecking
   if (!checkKeyOf(channel)) return t.flow.checkMissing
   if (!check?.report) return t.fcResultLabels.notChecked
   switch (check.report.status) {
     case 'fundingLive': return isForceClosePhase(channel.phase) ? t.fcResultLabels.confirming : t.flow.fundingLive
     case 'settling': return t.fcResultLabels.awaitingSettlement
-    case 'cooperative': return t.fcResultLabels.cooperativeOnchain
+    case 'cooperative':
+      if (check.report.commitmentTxStatus !== 'committed') return t.flow.noProof
+      return channel.phase === 'closed' ? t.flow.cooperativeClose : t.fcResultLabels.cooperativeOnchain
     default: return t.fcResultLabels[check.report.status]
   }
 }
@@ -80,14 +81,14 @@ function tlcNumber(id: string) {
   return /^(0x[\da-f]+|\d+)$/i.test(id) ? BigInt(id).toString() : id
 }
 
-function Peer({ channel }: { channel: MonitoredChannel }) {
+function Peer({ channel, completed }: { channel: MonitoredChannel; completed?: boolean }) {
   const t = useT()
   return (
     <>
       {channel.peer && <span title={channel.peer}>{channel.peerName ?? shorten(channel.peer, 8, 5)}</span>}
-      <span className="flowConnection" data-online={channel.peerConnected ?? 'unknown'}>
+      {!completed && <span className="flowConnection" data-online={channel.peerConnected ?? 'unknown'}>
         {channel.peerConnected == null ? t.flow.peerUnknown : channel.peerConnected ? t.flow.peerOnline : t.flow.peerOffline}
-      </span>
+      </span>}
     </>
   )
 }
@@ -130,11 +131,11 @@ function ChannelDetails({ channel, check, onTrace }: ChannelDetailsProps) {
       {channel.phase === 'offchain' && (channel.localBalance || channel.remoteBalance) && (
         <div>{t.flow.channelBalance} · {t.fcOurBalance(amount(channel.localBalance))} · {t.fcTheirBalance(amount(channel.remoteBalance))}</div>
       )}
-      {channel.phase === 'offchain' && (channel.offeredTlcBalance || channel.receivedTlcBalance) && (
+      {(channel.phase === 'offchain' || channel.phase === 'closed') && (channel.offeredTlcBalance || channel.receivedTlcBalance) && (
         <div>{t.flow.offered} {amount(channel.offeredTlcBalance)} · {t.flow.receivedTlc} {amount(channel.receivedTlcBalance)}</div>
       )}
       {channel.outpoint && <div>Funding <FlowHash value={channel.outpoint.txHash} />:{channel.outpoint.index}</div>}
-      {commitment && <div>{t.fcColCommitment} <FlowHash value={commitment} /></div>}
+      {commitment && <div>{check?.report?.status === 'cooperative' ? t.flow.closeTx : t.fcColCommitment} <FlowHash value={commitment} /></div>}
       {check && check.checkedAt > 0 && <div>{t.fcCheckedAt(new Date(check.checkedAt).toLocaleString())}</div>}
       {check?.error && <div className="flowError">{check.error}</div>}
       {channel.outpoint && <button className="btn btnGhost" onClick={() => onTrace(channel)}>{t.fcTrace} ↗</button>}
@@ -165,7 +166,7 @@ function Evidence({ row, onTrace }: { row: TlcRow; onTrace: FlowActions['onTrace
 
 type SideProps = { expanded: boolean; onTrace: FlowActions['onTrace'] }
 
-function LegView({ row, expanded, onTrace }: SideProps & { row: TlcRow }) {
+function LegView({ row, expanded, onTrace, completed }: SideProps & { row: TlcRow; completed: boolean }) {
   const t = useT()
   const { channel, tlc, assessment } = row
   const left = assessment.timeLeftMs
@@ -178,7 +179,7 @@ function LegView({ row, expanded, onTrace }: SideProps & { row: TlcRow }) {
     <div className="flowLeg" data-level={assessment.severity}>
       <div className="flowSide">
         <strong>{side}</strong>
-        <Peer channel={channel} />
+        <Peer channel={channel} completed={completed} />
         <span title={channel.channelId}>#{tlcNumber(tlc.id)}</span>
       </div>
       <ChannelLine channel={channel} />
@@ -192,8 +193,8 @@ function LegView({ row, expanded, onTrace }: SideProps & { row: TlcRow }) {
       </div>
       <div className="flowState" data-active={!onchain}>
         <span>{t.flow.off}</span>
-        <div title={tlc.code || '—'}>{offchainLabel(row, t)}
-          {!onchain && tlc.progress !== 'active' ? ` · ${t.flow.unknownResult}` : null}
+        <div title={tlc.code || '—'}>{completed ? t.flow.removalConfirmed : offchainLabel(row, t)}
+          {!completed && !onchain && tlc.progress !== 'active' ? ` · ${t.flow.unknownResult}` : null}
         </div>
       </div>
       <div className="flowState" data-active={onchain}>
@@ -251,6 +252,7 @@ function RouteView({ route, expanded, onTrace }: SideProps & { route: PaymentRou
   const { first, inbound, outbound, expiryDeltaMs, severity, verdict } = route
   const { channel } = first
   const atRisk = verdict === 'paidUnverified' || verdict === 'mismatch'
+  const completed = verdict === 'cooperativeClosed'
   const paired = inbound && outbound
   const network = channel.chainHash && detectNetworkByChainHash(channel.chainHash)
   const delta = expiryDeltaMs == null || expiryDeltaMs === 0 ? '0'
@@ -258,19 +260,20 @@ function RouteView({ route, expanded, onTrace }: SideProps & { route: PaymentRou
   return (
     <div className={`flowRoute${paired ? ' flowPaired' : ''}`} data-level={severity}>
       {outbound && !inbound ? <Gap route={route} upstream expanded={expanded} onTrace={onTrace} /> :
-        <LegView row={first} expanded={expanded} onTrace={onTrace} />}
+        <LegView row={first} completed={completed} expanded={expanded} onTrace={onTrace} />}
       <div className="flowRelay">
         <div className="flowNode">
           <span>{paired ? t.flow.relay : t.flow.node}</span>
           <b title={channel.nodeName}>{channel.nodeName}</b>
         </div>
         <strong className="flowVerdict">{t.flow.verdict[verdict]}</strong>
+        {completed && expanded && <span>{t.flow.completedNote}</span>}
         {route.nextHopRefund && <span>{route.nextHopRefund.node} · {t.flow.tx} <FlowHash value={route.nextHopRefund.txHash} /></span>}
         {atRisk && outbound && <b className="flowPaid">{t.flow.atRisk} {formatChannelAmount(outbound.tlc.amount, outbound.channel.isUdt)}</b>}
         {expiryDeltaMs != null && <span title={t.flow.deltaHint}>{t.flow.delta} {delta}</span>}
         {expanded && channel.chainHash && <span title={channel.chainHash}>{network === 'custom' ? shorten(channel.chainHash) : network}</span>}
       </div>
-      {outbound ? <LegView row={outbound} expanded={expanded} onTrace={onTrace} /> :
+      {outbound ? <LegView row={outbound} completed={completed} expanded={expanded} onTrace={onTrace} /> :
         inbound ? <Gap route={route} upstream={false} expanded={expanded} onTrace={onTrace} /> : <div />}
     </div>
   )
@@ -287,25 +290,27 @@ function paymentChannels(group: PaymentGroup) {
   return channels
 }
 
-function PaymentCard({ group, onCheck, onTrace }: FlowActions & { group: PaymentGroup }) {
+function PaymentCard({ group, onCheck, onTrace, checking, level }: FlowActions & {
+  group: PaymentGroup; checking: boolean; level?: InspectionFinding['level']
+}) {
   const t = useT()
   const [expanded, setExpanded] = useState(false)
   const channels = paymentChannels(group)
   const targets = [...channels.keys()].filter(channel => checkKeyOf(channel))
-  const checking = targets.some(channel => channels.get(channel)?.status === 'checking')
+  const label = level ? t.inspection.verdict[level] : t.tlcSeverityLabels[group.severity]
   return (
-    <article className="flowPayment" data-level={group.severity}>
+    <article className="flowPayment" data-level={level ?? group.severity}>
       <header>
         <span className="flowLevel">
-          {group.routes[0].verdict === 'mismatch' ? t.flow.possibleLoss : t.tlcSeverityLabels[group.severity]}
+          {group.routes[0].verdict === 'mismatch' ? t.flow.possibleLoss : label}
         </span>
         {group.hash ? <FlowHash value={group.hash} long full={expanded} /> : <span>{t.flow.missingHash}</span>}
         <span className="flowCount">{group.rows.length} TLC</span>
         <div className="flowActions">
           {targets.length > 0 && (
             <button className="btn btnGhost" disabled={checking} title={t.flow.checkHash}
-              onClick={() => onCheck(targets, 'force')}>
-              {checking ? t.fcChecking : t.flow.checkHash}
+              onClick={() => onCheck(targets)}>
+              {t.flow.checkHash}
             </button>
           )}
           <button className="btn btnGhost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
@@ -322,11 +327,12 @@ function PaymentCard({ group, onCheck, onTrace }: FlowActions & { group: Payment
 
 type InspectionProps = {
   result: TlcInspection
+  defaultExpanded: boolean
   onSelect: (query: string) => void
   onCloses: () => void
 }
 
-function InspectionSummary({ result, onSelect, onCloses }: InspectionProps) {
+function InspectionSummary({ result, onSelect, onCloses, defaultExpanded }: InspectionProps) {
   const t = useT()
   const labels = t.inspection
   const reasons = { ...t.tlcReasonLabels, ...t.fcResultLabels, ...t.flow.verdict, ...labels.reasons }
@@ -336,16 +342,32 @@ function InspectionSummary({ result, onSelect, onCloses }: InspectionProps) {
     return item.forwardingTlcId ? side + ' #' + tlcNumber(item.forwardingTlcId) : side
   }
   const [showAll, setShowAll] = useState(false)
+  const [expanded, setExpanded] = useState(defaultExpanded)
+  const { counts } = result
+  const summary = summarizeInspection(counts, result.nodes.flatMap(node => node.findings), result.complete)
   const nodes = showAll ? result.nodes : result.nodes.slice(0, 5)
   return (
     <section className="inspectionPanel" data-verdict={result.verdict}>
       <header role="status">
-        <strong>{labels.title} · {labels.verdict[result.verdict]}</strong>
-        {!result.complete && result.verdict !== 'incomplete' && <b>{labels.verdict.incomplete}</b>}
-        <span>{t.tlcStatNodes} {result.nodes.length}</span>
-        <span>{labels.channels(result.checkedChannels, result.channels)}</span>
+        <strong>Fiber TLC · {labels.notice[summary.level]}</strong>
+        {!result.complete && <b>{labels.verdict.incomplete}</b>}
+        <span>{t.tlcStatNodes} {counts.nodes - counts.failedNodes}/{counts.nodes}</span>
+        {counts.failedNodes < counts.nodes && <>
+          <span>{labels.channels(counts.checkedChannels, result.channels)}</span>
+          <span>{t.tlcStatOpenTlcs} {counts.openTlcs}/{counts.tlcs}</span>
+          <span>{t.flow.payments} {counts.payments}</span>
+          <span>{t.flow.risk} {counts.paidAtRisk}</span>
+          <span>{t.flow.possibleLoss} {counts.possibleLoss}</span>
+        </>}
+        <button className="btn btnGhost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? labels.hideDetails : labels.showDetails}
+        </button>
       </header>
-      {nodes.map((node, index) => (
+      {(summary.reviews > 0 || counts.awaitingHtlcs > 0) && <div className="inspectionFoot">
+        {summary.reviews > 0 && <span>{labels.reviews(summary.reviews, summary.reviewPayments)}</span>}
+        {counts.awaitingHtlcs > 0 && <span>{labels.awaiting(counts.awaitingHtlcs)}</span>}
+      </div>}
+      {expanded && nodes.map((node, index) => (
         <div className="inspectionNode" key={node.node + index} data-verdict={node.verdict}>
           <div className="inspectionLine">
             <b>{node.node}</b>
@@ -373,13 +395,13 @@ function InspectionSummary({ result, onSelect, onCloses }: InspectionProps) {
           </div>}
         </div>
       ))}
-      {result.nodes.length > 5 && <button className="btn btnGhost" onClick={() => setShowAll(!showAll)}>
+      {expanded && result.nodes.length > 5 && <button className="btn btnGhost" onClick={() => setShowAll(!showAll)}>
         {showAll ? labels.fewer : labels.more}
       </button>}
-      <div className="inspectionFoot">
+      {expanded && <div className="inspectionFoot">
         <span>{labels.hint}</span>
         <button className="btn btnGhost" onClick={onCloses}>{t.flow.closes} ↗</button>
-      </div>
+      </div>}
     </section>
   )
 }
@@ -387,10 +409,12 @@ function InspectionSummary({ result, onSelect, onCloses }: InspectionProps) {
 type PaymentFlowsProps = FlowActions & {
   payments: PaymentGroup[]
   inspection: TlcInspection | null
+  showInspection: boolean
+  checking: boolean
   onCloses: () => void
 }
 
-export default function PaymentFlows({ payments, onCheck, onTrace, inspection, onCloses }: PaymentFlowsProps) {
+export default function PaymentFlows({ payments, onCheck, onTrace, inspection, onCloses, showInspection, checking }: PaymentFlowsProps) {
   const t = useT()
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<PaymentFilter>('all')
@@ -402,11 +426,16 @@ export default function PaymentFlows({ payments, onCheck, onTrace, inspection, o
       || g.rows.some(r => contains(r.tlc.forwardingChannelId))
       || [...paymentChannels(g).keys()].some(c => [c.nodeName, c.peer, c.peerName, c.channelId].some(contains))) : payments
   }, [payments, query])
-  const filtered = matches.filter(g => matchesPaymentFilter(g, filter))
+  const matchesFilter = (group: PaymentGroup, current: PaymentFilter) => {
+    const level = inspection?.paymentLevels.get(group.hash)
+    if (current === 'attention' && level) return level === 'warning' || level === 'danger'
+    return matchesPaymentFilter(group, current)
+  }
+  const filtered = matches.filter(g => matchesFilter(g, filter))
   const labels = { ...t.tlcFilterLabels, risk: t.flow.risk, forwarding: t.flow.forwarding }
   return (
     <div className="flowBoard">
-      {inspection && <InspectionSummary result={inspection} onCloses={onCloses} onSelect={value => {
+      {inspection && <InspectionSummary result={inspection} defaultExpanded={showInspection} onCloses={onCloses} onSelect={value => {
         setQuery(value)
         setFilter('all')
         setLimit(pageSize)
@@ -415,7 +444,7 @@ export default function PaymentFlows({ payments, onCheck, onTrace, inspection, o
         <div className="flowFilters">
           {paymentFilters.map(f => (
             <button key={f} aria-pressed={filter === f} data-filter={f} onClick={() => { setFilter(f); setLimit(pageSize) }}>
-              {labels[f]} <b>{matches.filter(g => matchesPaymentFilter(g, f)).length}</b>
+              {labels[f]} <b>{matches.filter(g => matchesFilter(g, f)).length}</b>
             </button>
           ))}
         </div>
@@ -423,7 +452,8 @@ export default function PaymentFlows({ payments, onCheck, onTrace, inspection, o
           value={query} onChange={e => { setQuery(e.target.value); setLimit(pageSize) }} />
       </div>
       {filtered.slice(0, limit).map(group => (
-        <PaymentCard key={group.key} group={group} onTrace={onTrace} onCheck={onCheck} />
+        <PaymentCard key={group.key} group={group} onTrace={onTrace} onCheck={onCheck}
+          checking={checking} level={inspection?.paymentLevels.get(group.hash)} />
       ))}
       {filtered.length === 0 && (
         <div className="flowEmpty">

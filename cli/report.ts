@@ -106,13 +106,27 @@ export async function run(options: Options) {
   const { checks, coverage } = await checkChannels(scan.channels, options)
   const assessedAtMs = Date.now()
   const data = buildTlcMonitorData(scan, checks, assessedAtMs, options.windowMinutes * 60_000)
+  const failed = scan.nodes.filter(n => !n.ok)
+  const peerErrors = scan.nodes.filter(n => n.peerError).map(n => ({ node: n.nodeName, error: n.peerError }))
+  if (options.command === 'check') {
+    const inspection = inspectTlcSafety(scan, checks, data)
+    const alert = inspection.verdict !== 'clear' && !(inspection.verdict === 'review' && options.failOn === 'warning')
+    return result(options, scan.scannedAt, failed.length, !inspection.complete, alert, {
+      assessedAtMs, windowMinutes: options.windowMinutes, verdict: inspection.verdict,
+      counts: inspection.counts,
+      nodes: inspection.nodes.map(n => ({
+        ...n, findingCount: n.findings.length, findings: options.summary ? undefined : n.findings,
+      })),
+      payments: options.evidence ? data.payments.map(payment) : undefined,
+      forceCloses: options.evidence ? data.forceCloseRows.map(forceClose) : undefined,
+      onchain: coverage, nodeErrors: failed.map(n => ({ node: n.nodeName, error: n.error })), peerErrors,
+    })
+  }
   const closes = options.command === 'force-close'
   const groups = data.payments.filter(g => closes
     ? g.rows.some(r => isForceClosePhase(r.channel.phase))
     : !options.hash || g.hash === options.hash)
   const selected = groups.filter(g => matchesPaymentFilter(g, options.filter))
-  const failed = scan.nodes.filter(n => !n.ok)
-  const peerErrors = scan.nodes.filter(n => n.peerError).map(n => ({ node: n.nodeName, error: n.peerError }))
   const counts = {
     nodes: scan.nodes.length, failedNodes: failed.length,
     payments: groups.length, matchedPayments: selected.length,
@@ -122,28 +136,6 @@ export async function run(options: Options) {
     attention: groups.filter(g => isAttention(g.severity)).length,
     forceCloseAttention: data.counts.forceCloseAttention,
     unclaimedShannons: data.counts.unclaimedShannons.toString(),
-  }
-  if (options.command === 'check') {
-    const inspection = inspectTlcSafety(scan, checks, data)
-    const alert = inspection.verdict !== 'clear' && !(inspection.verdict === 'review' && options.failOn === 'warning')
-    return result(options, scan.scannedAt, failed.length, !inspection.complete, alert, {
-      assessedAtMs, windowMinutes: options.windowMinutes, verdict: inspection.verdict,
-      counts: {
-        nodes: counts.nodes, failedNodes: counts.failedNodes,
-        incompleteNodes: inspection.nodes.filter(n => !n.complete).length,
-        findings: inspection.nodes.reduce((sum, n) => sum + n.findings.length, 0),
-        payments: counts.payments, paidAtRisk: counts.paidAtRisk, possibleLoss: counts.possibleLoss,
-        tlcs: data.tlcRows.length, openTlcs: data.counts.tlcOpen,
-        checkedChannels: inspection.checkedChannels, unclaimedShannons: counts.unclaimedShannons,
-        awaitingHtlcs: data.forceCloseRows.filter(row => row.assessment.result === 'awaitingHtlcs').length,
-      },
-      nodes: inspection.nodes.map(n => ({
-        ...n, findingCount: n.findings.length, findings: options.summary ? undefined : n.findings,
-      })),
-      payments: options.evidence ? groups.map(payment) : undefined,
-      forceCloses: options.evidence ? data.forceCloseRows.map(forceClose) : undefined,
-      onchain: coverage, nodeErrors: failed.map(n => ({ node: n.nodeName, error: n.error })), peerErrors,
-    })
   }
   const alert = options.failOn === 'risk' ? counts.paidAtRisk > 0 :
     options.failOn === 'danger' ? counts.danger > 0 :

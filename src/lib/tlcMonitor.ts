@@ -15,7 +15,6 @@ export function isAttention(severity: TlcSeverity): boolean {
 
 export const DEFAULT_SAFETY_WINDOW_MINUTES = 160
 export const AUTO_RESCAN_OPTIONS = [0, 1, 5, 15]
-export const ONCHAIN_RECHECK_MS = 5 * 60 * 1000
 export const WARNING_LEAD_MS = 60 * 60 * 1000
 export const LONG_PENDING_MS = 30 * 60 * 1000
 export const CLAIM_GRACE_MS = 60 * 60 * 1000
@@ -256,14 +255,10 @@ export function buildMonitoredChannel(
 }
 
 export type OnchainCheck = {
-  status: 'checking' | 'done' | 'error'
+  status: 'done' | 'error'
   report: CommitmentSettlementReport | null
   error: string | null
   checkedAt: number
-}
-
-export function isFinalReport(report: CommitmentSettlementReport | null): boolean {
-  return report?.status === 'settled' || report?.status === 'revoked' || report?.status === 'cooperative'
 }
 
 export type TlcPhase =
@@ -401,6 +396,12 @@ function pairForwardingLegs(channels: MonitoredChannel[]): Map<MonitoredTlc, Leg
   return pairs
 }
 
+function removedOnClosedChannel({ channel, tlc }: Leg) {
+  const zero = (value: string | null) => value != null && /^(?:0x)?0+$/i.test(value)
+  return channel.phase === 'closed' && channel.stateFlags.length === 1 && normalizeToken(channel.stateFlags[0]) === 'cooperative' &&
+    tlc.progress === 'removed' && zero(channel.offeredTlcBalance) && zero(channel.receivedTlcBalance)
+}
+
 export function autoOnchainChannels(channels: MonitoredChannel[]): MonitoredChannel[] {
   const pairs = pairForwardingLegs(channels)
   const linked = new Set<MonitoredTlc>()
@@ -410,7 +411,7 @@ export function autoOnchainChannels(channels: MonitoredChannel[]): MonitoredChan
     linked.add(outgoing.tlc)
   }
   return channels.filter((c) => c.phase === 'forceClosing' || c.phase === 'settling' ||
-    (c.phase === 'settled' && c.tlcs.some((tlc) => linked.has(tlc))))
+    c.tlcs.some(tlc => linked.has(tlc) && (c.phase === 'settled' || removedOnClosedChannel({ channel: c, tlc }))))
 }
 
 function checkForwardingLeg(leg: Leg | null, checks: Record<string, OnchainCheck>): ForwardingEvidence {
@@ -789,7 +790,7 @@ export type TlcRow = Leg & { assessment: TlcAssessment; check: OnchainCheck | nu
 
 export type PaymentVerdict =
   | 'mismatch' | 'paidUnverified' | 'upstreamRefund' | 'bothClaimed' | 'bothRefunded'
-  | 'nextHopRefund'
+  | 'nextHopRefund' | 'cooperativeClosed'
   | 'outboundRefund' | 'received' | 'pending' | 'unverified' | 'unmatched' | 'outboundRemoved'
   | 'inboundOnly' | 'outboundOnly' | 'unknown'
 
@@ -848,7 +849,16 @@ export function settlementOutcome(row: TlcRow) {
   return row.assessment.locked ? 'locked' : 'unknown'
 }
 
-function paymentVerdict(first: TlcRow, incoming: TlcRow | null, outgoing: TlcRow | null): PaymentVerdict {
+function confirmedCooperativeClose(row: TlcRow, scannedAt: number) {
+  const { check, tlc } = row
+  const report = check?.report
+  return removedOnClosedChannel(row) && tlc.expiryMs != null && (toBigInt(tlc.amount) ?? 0n) > 0n &&
+    check?.status === 'done' && check.checkedAt >= scannedAt && !check.error &&
+    report?.status === 'cooperative' && report.commitmentTxStatus === 'committed' &&
+    validHash(report.commitmentTxHash ?? '') && !report.truncated && !report.remaining && !report.liveCell && !report.steps.length
+}
+
+function paymentVerdict(first: TlcRow, incoming: TlcRow | null, outgoing: TlcRow | null, scannedAt: number): PaymentVerdict {
   const upstream = incoming && settlementOutcome(incoming)
   const downstream = outgoing && settlementOutcome(outgoing)
   const received = upstream === 'received'
@@ -865,19 +875,21 @@ function paymentVerdict(first: TlcRow, incoming: TlcRow | null, outgoing: TlcRow
   if (refunded) return returned ? 'bothRefunded' : 'outboundRefund'
   if (returned) return 'upstreamRefund'
   if (received) return 'received'
+  if (confirmedCooperativeClose(incoming, scannedAt) && confirmedCooperativeClose(outgoing, scannedAt) &&
+      checkKeyOf(incoming.channel) !== checkKeyOf(outgoing.channel)) return 'cooperativeClosed'
   if (!incoming.assessment.resolved && outgoing.tlc.progress !== 'active' && !outgoing.assessment.locked) return 'outboundRemoved'
   if (incoming.assessment.resolved || outgoing.assessment.resolved ||
     incoming.check?.status === 'error' || outgoing.check?.status === 'error') return 'unverified'
   return 'pending'
 }
 
-function makeRoute(first: TlcRow, paired: TlcRow | null, linked: RouteChannel | null): PaymentRoute {
+function makeRoute(first: TlcRow, paired: TlcRow | null, linked: RouteChannel | null, scannedAt: number): PaymentRoute {
   const inbound = first.tlc.direction === 'inbound' ? first : null
   const outbound = first.tlc.direction === 'outbound' ? first : paired
-  const verdict = paymentVerdict(first, inbound, outbound)
+  const verdict = paymentVerdict(first, inbound, outbound, scannedAt)
   let severity = maxSeverity(first.assessment.severity, paired?.assessment.severity ?? 'ok')
   if (verdict === 'unmatched' || verdict === 'unverified' || verdict === 'unknown' || verdict === 'outboundRemoved' ||
-    [first, paired].some(row => row && row.assessment.resolved && !row.assessment.settledTxHash)) {
+    (verdict !== 'cooperativeClosed' && [first, paired].some(row => row && row.assessment.resolved && !row.assessment.settledTxHash))) {
     severity = maxSeverity(severity, 'info')
   }
   if (verdict === 'mismatch') severity = 'danger'
@@ -973,7 +985,7 @@ function buildPaymentGroups(
     if (hasLink(row)) group.hasForwarding = true
     if (pairedOutbounds.has(row.tlc)) continue
     const leg = pairs.get(row.tlc)
-    const route = makeRoute(row, leg ? byTlc.get(leg.tlc) ?? null : null, leg ? null : referencedChannel(row))
+    const route = makeRoute(row, leg ? byTlc.get(leg.tlc) ?? null : null, leg ? null : referencedChannel(row), scan.scannedAt)
     group.routes.push(route)
   }
   for (const group of groups.values()) {

@@ -59,6 +59,7 @@ function paymentRef(row: TlcRow) {
 
 export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, OnchainCheck>, data: TlcMonitorData) {
   const results = new Map<string, NodeInspection>()
+  const paymentLevels = new Map<string, InspectionFinding['level']>()
   const peerFailures = new Set(scan.nodes.filter(n => n.peerError).map(n => n.nodeId))
   const locked = new Map<TlcRow['channel'], number>()
   for (const row of data.tlcRows) {
@@ -67,6 +68,8 @@ export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, On
   function flag(id: string, finding: InspectionFinding) {
     const node = results.get(id)!
     node.findings.push(finding)
+    const hash = finding.paymentHash?.toLowerCase()
+    if (hash && rank[finding.level] > rank[paymentLevels.get(hash) ?? 'clear']) paymentLevels.set(hash, finding.level)
     if (finding.level === 'incomplete') node.complete = false
     if (rank[finding.level] > rank[node.verdict]) node.verdict = finding.level
   }
@@ -176,10 +179,22 @@ export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, On
 
   const nodes = [...results.values()].sort((a, b) => rank[b.verdict] - rank[a.verdict])
   for (const n of nodes) n.findings.sort((a, b) => rank[b.level] - rank[a.level])
+  const checkedChannels = nodes.reduce((sum, n) => sum + n.checkedChannels, 0)
   return {
     verdict: nodes[0]?.verdict ?? 'incomplete', complete: nodes.length > 0 && nodes.every(n => n.complete),
-    checkedChannels: nodes.reduce((total, n) => total + n.checkedChannels, 0),
-    channels: scan.channels.length, nodes,
+    paymentLevels,
+    counts: {
+      nodes: nodes.length, failedNodes: data.counts.nodesFailed,
+      incompleteNodes: nodes.filter(n => !n.complete).length,
+      findings: nodes.reduce((sum, n) => sum + n.findings.length, 0),
+      payments: data.payments.length, paidAtRisk: data.payments.filter(g => g.paidAtRisk).length,
+      possibleLoss: data.payments.filter(g => g.routes.some(r => r.verdict === 'mismatch')).length,
+      tlcs: data.tlcRows.length, openTlcs: data.counts.tlcOpen,
+      checkedChannels,
+      unclaimedShannons: data.counts.unclaimedShannons.toString(),
+      awaitingHtlcs: data.forceCloseRows.filter(row => row.assessment.result === 'awaitingHtlcs').length,
+    },
+    checkedChannels, channels: scan.channels.length, nodes,
   }
 }
 

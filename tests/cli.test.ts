@@ -75,8 +75,18 @@ function fixture() {
   return { channels, transactions, spends }
 }
 
-async function mockRpc(t: TestContext, snapshot?: { channels: unknown[]; peers?: unknown[] }) {
+async function mockRpc(t: TestContext, snapshot?: { channels: unknown[]; peers?: unknown[]; cooperative?: boolean }) {
   const { channels, transactions, spends } = fixture()
+  if (snapshot?.cooperative) {
+    for (const [i, args] of [...spends.keys()].entries()) {
+      const closing = hash(21 + i)
+      spends.set(args, closing)
+      transactions.set(closing, {
+        transaction: { inputs: [{ previous_output: channels[i].channel_outpoint }], outputs: [], witnesses: [] },
+        tx_status: { status: 'committed', block_hash: hash(44) },
+      })
+    }
+  }
   const calls: { path: string; method: string; auth?: string; params: unknown[] }[] = []
   const server = createServer(async (req, res) => {
     let body = ''
@@ -94,7 +104,7 @@ async function mockRpc(t: TestContext, snapshot?: { channels: unknown[]; peers?:
       case 'node_info': result = { chain_hash: chainHash, version: 'test' }; break
       case 'list_channels': result = path === '/invalid' ? {} : { channels: snapshot?.channels ?? channels }; break
       case 'list_peers': result = { peers: snapshot?.peers ?? [{}] }; break
-      case 'get_live_cell': result = { status: snapshot ? 'live' : 'dead' }; break
+      case 'get_live_cell': result = { status: snapshot && !snapshot.cooperative ? 'live' : 'dead' }; break
       case 'get_header': result = { timestamp: hex(1699999000000) }; break
       case 'get_transaction': result = transactions.get(params[0]); break
       case 'get_transactions': result = { objects: [{ io_type: 'input', tx_hash: spends.get(params[0].script.args) }] }; break
@@ -168,6 +178,33 @@ function forwardingSnapshot() {
   })
   return { channels, peers: channels.map(c => ({ pubkey: c.pubkey })) }
 }
+
+test('check and notification clear an acknowledged pair after verifying both cooperative spends', async t => {
+  const channels = fixture().channels.map((c, i) => ({
+    ...c, pubkey: hash(50 + i), state: { state_name: 'Closed', state_flags: 'COOPERATIVE' },
+    offered_tlc_balance: '0x0', received_tlc_balance: '0x0',
+    pending_tlcs: [{ ...c.pending_tlcs[0], status: { [i ? 'Outbound' : 'Inbound']: 'RemoveAckConfirmed' } }],
+  }))
+  const { url } = await mockRpc(t, { channels, peers: [], cooperative: true })
+  const args = ['--node', 'relay=' + url, '--ckb-rpc', url + '/ckb']
+  const { code, result } = await invoke(['check', '--fail-on', 'warning', '--evidence', ...args])
+  assert.equal(code, 0)
+  assert.equal(result.verdict, 'clear')
+  assert.equal(result.counts.checkedChannels, 2)
+  assert.equal(result.counts.findings, 0)
+  const route = result.payments[0].routes[0]
+  assert.equal(route.verdict, 'cooperativeClosed')
+  assert.equal(route.upstreamChannel.peerConnected, false)
+  assert.equal(route.inbound.onchain.outcome, 'unknown')
+  assert.equal(route.outbound.onchain.outcome, 'unknown')
+  const notice = await buildNotification(JSON.stringify(result), { CHECK_EXIT_CODE: String(code), CHECK_OUTCOME: 'success' })
+  assert.equal(notice.alert, false)
+  assert.match(notice.content, /巡检正常/)
+  assert.doesNotMatch(notice.content, /待核实|<@/)
+  const unchecked = await invoke(['tlc', '--onchain', 'off', '--node', 'relay=' + url])
+  assert.equal(unchecked.code, 0)
+  assert.equal(unchecked.result.payments[0].routes[0].verdict, 'unverified')
+})
 
 test('check requires complete live funding and peer evidence before returning clear', async t => {
   const snapshot = forwardingSnapshot()

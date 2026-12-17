@@ -4,7 +4,7 @@ import { copyToClipboard } from './lib/clipboard'
 import { hexToNumberMaybe, formatJson, isHttpUrl, safeUrlLabel, shorten } from './lib/format'
 import { loadNodes, saveNodes, type MonitoredNode } from './lib/storage'
 import { callFiberRpc } from './lib/rpc'
-import { fetchNodeSummary, runWithConcurrency, scanTlcNodes, type NodeSummary } from './lib/monitorScan'
+import { checkFunding, fetchNodeSummary, runWithConcurrency, scanTlcNodes, type NodeSummary } from './lib/monitorScan'
 import { inspectTlcSafety, type TlcInspection } from './lib/tlcInspection'
 import { addressPresenceInTrace, buildTraceEvidence, matchChannelToTrace, type AddressPresence } from './lib/traceAssociation'
 import { loadLang, saveLang, translations, I18nContext, useT, type Lang, type Translations } from './lib/i18n'
@@ -23,7 +23,6 @@ import {
   formatCkbBalance,
   formatChannelAmount,
   lockScriptToAddress,
-  traceCommitmentSettlement,
   type CkbNetwork,
   type TraceItem,
   type ParsedLockArgs,
@@ -35,15 +34,11 @@ import {
 import {
   AUTO_RESCAN_OPTIONS,
   CLAIM_GRACE_MS,
-  ONCHAIN_RECHECK_MS,
   WARNING_LEAD_MS,
-  autoOnchainChannels,
   buildTlcMonitorData,
   checkKeyOf,
   formatDurationShort,
   isAttention,
-  isFinalReport,
-  isForceClosePhase,
   isOnchainTlcPhase,
   loadTlcMonitorSettings,
   ourWitnessBalanceKind,
@@ -268,7 +263,6 @@ async function fetchNodeDetails(node: MonitoredNode, opts?: { onlyPending?: bool
 
 const BASE_DOCUMENT_TITLE = document.title
 
-type TlcCheckMode = 'auto' | 'refresh' | 'force'
 type TlcScanState = {
   status: 'idle' | 'scanning' | 'done' | 'error'
   inspection?: boolean
@@ -1250,14 +1244,10 @@ function App() {
   const [tlcChecks, setTlcChecks] = useState<Record<string, OnchainCheck>>({})
   const [tlcCustomCkbRpcUrl, setTlcCustomCkbRpcUrl] = useState('')
   const [tlcNow, setTlcNow] = useState(0)
-  const tlcChecksRef = useRef(tlcChecks)
-  const tlcInFlightRef = useRef(new Set<string>())
+  const [tlcCheckingCount, setTlcCheckingCount] = useState(0)
+  const tlcInFlightRef = useRef(false)
   const tlcFirstSeenRef = useRef(new Map<string, number>())
   const tlcScanRunningRef = useRef(false)
-
-  useEffect(() => {
-    tlcChecksRef.current = tlcChecks
-  }, [tlcChecks])
 
   const updateTlcSettings = useCallback((patch: Partial<TlcMonitorSettings>) => {
     setTlcSettings((prev) => {
@@ -1267,69 +1257,30 @@ function App() {
     })
   }, [])
 
-  const runTlcOnchainChecks = useCallback(
-    async (targets: MonitoredChannel[], mode: TlcCheckMode) => {
-      const startedAt = Date.now()
-      const jobs: { key: string; channel: MonitoredChannel; previous: CommitmentSettlementReport | null }[] = []
-      for (const channel of targets) {
-        const key = checkKeyOf(channel)
-        if (!key || !channel.outpoint || tlcInFlightRef.current.has(key)) continue
-        const existing = tlcChecksRef.current[key]
-        if (mode !== 'force' && existing?.status !== 'error' && isFinalReport(existing?.report ?? null)) continue
-        const needsCommitment = isForceClosePhase(channel.phase) && existing?.report?.status === 'fundingLive'
-          && existing.report.commitmentTxHash !== channel.knownCommitmentTxHash
-        if (mode === 'auto' && existing && !needsCommitment && startedAt - existing.checkedAt < ONCHAIN_RECHECK_MS) continue
-        tlcInFlightRef.current.add(key)
-        jobs.push({ key, channel, previous: mode === 'force' ? null : existing?.report ?? null })
-      }
-      if (!jobs.length) return
-      setTlcChecks((prev) => {
-        const next = { ...prev }
-        for (const { key } of jobs) {
-          next[key] = {
-            status: 'checking',
-            report: prev[key]?.report ?? null,
-            error: null,
-            checkedAt: prev[key]?.checkedAt ?? 0,
-          }
-        }
-        return next
+  const runTlcOnchainChecks = useCallback(async (targets: MonitoredChannel[], fullScan = false) => {
+    if (tlcInFlightRef.current) return
+    tlcInFlightRef.current = true
+    try {
+      const { checks } = await checkFunding(targets, {
+        endpoint: defaultUrl => {
+          const url = defaultUrl || tlcCustomCkbRpcUrl.trim()
+          if (!url) throw new Error(t.customNetworkNoRpc)
+          return url
+        },
+        describeError: err => err instanceof Error ? err.message : String(err),
+        onRemaining: setTlcCheckingCount,
       })
-      const customRpcUrl = tlcCustomCkbRpcUrl.trim()
-      await runWithConcurrency(jobs, 4, async ({ key, channel, previous }) => {
-        const cfg = resolveNetworkConfig(detectNetworkByChainHash(channel.chainHash ?? ''), customRpcUrl, '')
-        let check: OnchainCheck
-        if (!cfg.rpcUrl || !channel.outpoint) {
-          check = { status: 'error', report: previous, error: t.customNetworkNoRpc, checkedAt: Date.now() }
-        } else {
-          try {
-            const report = await traceCommitmentSettlement(
-              cfg.rpcUrl,
-              cfg.commitmentCodeHash,
-              channel.outpoint,
-              isForceClosePhase(channel.phase) ? channel.knownCommitmentTxHash : null,
-              previous,
-            )
-            check = { status: 'done', report, error: null, checkedAt: Date.now() }
-          } catch (err) {
-            check = {
-              status: 'error',
-              report: previous,
-              error: err instanceof Error ? err.message : String(err),
-              checkedAt: Date.now(),
-            }
-          }
-        }
-        tlcInFlightRef.current.delete(key)
-        setTlcChecks((prev) => ({ ...prev, [key]: check }))
-      })
+      setTlcChecks(prev => fullScan ? checks : { ...prev, ...checks })
+      if (!fullScan) setTlcScanState(prev => prev.status === 'idle' ? { status: 'done' } : prev)
       setTlcNow(Date.now())
-    },
-    [tlcCustomCkbRpcUrl, t],
-  )
+    } finally {
+      tlcInFlightRef.current = false
+      setTlcCheckingCount(0)
+    }
+  }, [tlcCustomCkbRpcUrl, t])
 
   const runTlcScan = useCallback(async (inspection = false) => {
-    if (!nodes.length || tlcScanRunningRef.current || (inspection && tlcInFlightRef.current.size)) return
+    if (!nodes.length || tlcScanRunningRef.current || tlcInFlightRef.current) return
     tlcScanRunningRef.current = true
     setTlcScanState({ status: 'scanning', inspection })
     setTlcScanProgress({ completed: 0, total: nodes.length })
@@ -1340,10 +1291,8 @@ function App() {
           total: prev.total,
         }))
       })
+      await runTlcOnchainChecks(scan.channels, true)
       setTlcScan(scan)
-      setTlcNow(Date.now())
-      if (inspection) await runTlcOnchainChecks(scan.channels, 'force')
-      else await runTlcOnchainChecks(autoOnchainChannels(scan.channels), 'auto')
       setTlcScanState({ status: 'done', inspection })
     } catch (err) {
       setTlcScanState({
@@ -1381,12 +1330,8 @@ function App() {
     () => (tlcScan ? buildTlcMonitorData(tlcScan, tlcChecks, tlcNow, tlcWindowMs) : null),
     [tlcScan, tlcChecks, tlcNow, tlcWindowMs],
   )
-  const tlcCheckingCount = useMemo(
-    () => Object.values(tlcChecks).filter((c) => c.status === 'checking').length,
-    [tlcChecks],
-  )
   const tlcInspection = useMemo(() => {
-    if (!tlcScanState.inspection || tlcScanState.status !== 'done' || !tlcScan || !tlcData || tlcCheckingCount) return null
+    if (tlcScanState.status !== 'done' || !tlcScan || !tlcData || tlcCheckingCount) return null
     if (nodes.length !== tlcScan.nodes.length || nodes.some((n, i) => n.id !== tlcScan.nodes[i].nodeId)) return null
     return inspectTlcSafety(tlcScan, tlcChecks, tlcData)
   }, [tlcScanState, tlcScan, tlcData, tlcCheckingCount, nodes, tlcChecks])
@@ -3621,12 +3566,13 @@ function App() {
             customCkbRpcUrl={tlcCustomCkbRpcUrl}
             onCustomCkbRpcUrlChange={value => {
               setTlcCustomCkbRpcUrl(value)
-              setTlcScanState(prev => ({ ...prev, inspection: false }))
+              setTlcScanState({ status: 'idle' })
+              setTlcChecks({})
             }}
             onScan={() => void runTlcScan()}
             onInspect={() => void runTlcScan(true)}
-            onCheck={(channels, mode) => {
-              if (!tlcScanRunningRef.current) void runTlcOnchainChecks(channels, mode)
+            onCheck={channels => {
+              if (!tlcScanRunningRef.current) void runTlcOnchainChecks(channels)
             }}
             onTrace={openCommitmentTrace}
           />
@@ -4872,6 +4818,7 @@ function ForceCloseSteps({ channel, report }: { channel: MonitoredChannel; repor
 function ForceCloseMonitorRow({
   row,
   now,
+  busy,
   expanded,
   onToggle,
   onCheck,
@@ -4879,6 +4826,7 @@ function ForceCloseMonitorRow({
 }: {
   row: ForceCloseRow
   now: number
+  busy: boolean
   expanded: boolean
   onToggle: () => void
   onCheck: () => void
@@ -4887,7 +4835,6 @@ function ForceCloseMonitorRow({
   const t = useT()
   const { channel, check, assessment } = row
   const report = check?.report ?? null
-  const checking = check?.status === 'checking'
   const hasDetails = report != null && (report.steps.length > 0 || report.liveCell != null)
   return (
     <>
@@ -4908,8 +4855,8 @@ function ForceCloseMonitorRow({
         <td>{t.fcInitiatorLabels[channel.initiator ?? 'unknown']}</td>
         <td>
           <div style={{ display: 'grid', gap: 4 }}>
-            <span style={{ fontWeight: 600, color: checking ? undefined : severityColor(assessment.ownSeverity) }}>
-              {checking ? t.fcChecking : t.fcResultLabels[assessment.result]}
+            <span style={{ fontWeight: 600, color: severityColor(assessment.ownSeverity) }}>
+              {t.fcResultLabels[assessment.result]}
             </span>
             {assessment.notes.length ? (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
@@ -4969,9 +4916,9 @@ function ForceCloseMonitorRow({
               className="btn btnGhost"
               style={SMALL_BUTTON_STYLE}
               onClick={onCheck}
-              disabled={checking || !channel.outpoint || !channel.chainHash}
+              disabled={busy || !channel.outpoint || !channel.chainHash}
             >
-              {checking ? t.fcChecking : check ? t.fcRecheck : t.fcCheck}
+              {check ? t.fcRecheck : t.fcCheck}
             </button>
             <button className="btn btnGhost" style={SMALL_BUTTON_STYLE} onClick={onTrace} disabled={!channel.outpoint}>
               {t.fcTrace}
@@ -5027,7 +4974,7 @@ function TlcMonitorView({
   onCustomCkbRpcUrlChange: (value: string) => void
   onScan: () => void
   onInspect: () => void
-  onCheck: (channels: MonitoredChannel[], mode: TlcCheckMode) => void
+  onCheck: (channels: MonitoredChannel[]) => void
   onTrace: (channel: MonitoredChannel) => void
 }) {
   const t = useT()
@@ -5136,7 +5083,7 @@ function TlcMonitorView({
             <div className="spacer" />
             <button
               className="btn btnGhost"
-              onClick={() => onCheck(checkableChannels, 'refresh')}
+              onClick={() => onCheck(checkableChannels)}
               disabled={!checkableChannels.length || scanning || !!checkingCount}
             >
               {t.tlcCheckOnchainAll}
@@ -5223,6 +5170,7 @@ function TlcMonitorView({
       <div hidden={panel !== 'payments'}>
         {data ? (
           <PaymentFlows payments={data.payments} onCheck={onCheck} onTrace={onTrace} inspection={inspection}
+            showInspection={!!scanState.inspection} checking={scanning || !!checkingCount}
             onCloses={() => { setFcFilter('all'); setPanel('closes') }} />
         ) : (
           <div className="flowEmpty">
@@ -5327,9 +5275,10 @@ function TlcMonitorView({
                         key={row.channel.key}
                         row={row}
                         now={now}
+                        busy={scanning || !!checkingCount}
                         expanded={expanded.has(row.channel.key)}
                         onToggle={() => toggleExpanded(row.channel.key)}
-                        onCheck={() => onCheck([row.channel], 'force')}
+                        onCheck={() => onCheck([row.channel])}
                         onTrace={() => onTrace(row.channel)}
                       />
                     ))}

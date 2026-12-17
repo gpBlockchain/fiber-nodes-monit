@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { run } from './report'
 import type { InspectionFinding, InspectionVerdict } from '../src/lib/tlcInspection'
+import { summarizeInspection, type NoticeLevel } from '../src/lib/inspectionSummary.ts'
 
 type CheckReport = Extract<Awaited<ReturnType<typeof run>>['output'], { verdict: InspectionVerdict }>
 type Notification = { alert: boolean; content: string }
@@ -48,8 +49,6 @@ function rpcFailure(report: CheckReport, node: string, finding: InspectionFindin
   return ''
 }
 
-type NoticeLevel = 'loss' | 'risk' | 'review' | 'clear' | 'error'
-
 function notice(level: NoticeLevel, text: string, link: string): Notification {
   const alert = level !== 'review' && level !== 'clear'
   const title = {
@@ -86,10 +85,7 @@ export async function buildNotification(raw: string, env: NodeJS.ProcessEnv): Pr
     const { translations: { zh: t } } = await import('../src/lib/i18n.ts')
     const labels = { ...t.tlcReasonLabels, ...t.fcResultLabels, ...t.flow.verdict, ...t.inspection.reasons }
     const findings = nodes.flatMap((node, index) => (node.findings ?? []).map(finding => ({ node, index, finding })))
-    const reviews = findings.filter(({ finding }) => finding.level === 'review')
-    const loss = counts.possibleLoss > 0 || findings.some(({ finding }) => finding.reason === 'mismatch')
-    const risk = counts.paidAtRisk > 0 || findings.some(({ finding }) =>
-      finding.level === 'danger' || finding.level === 'warning' || finding.reason === 'paidUnverified')
+    const items = findings.map(({ finding }) => finding)
     const archiveFailed = env.ARCHIVE_OUTCOME === 'failure' || env.UPLOAD_OUTCOME === 'failure'
     const completed = (code === '0' && outcome === 'success') ||
       (verdict === 'review' && code === '4' && outcome === 'failure')
@@ -97,10 +93,10 @@ export async function buildNotification(raw: string, env: NodeJS.ProcessEnv): Pr
       counts.failedNodes === 0 && counts.incompleteNodes === 0 && counts.findings === findings.length &&
       counts.checkedChannels === report.onchain.selectedChannels && report.nodeErrors.length === 0 &&
       report.peerErrors.length === 0 && report.onchain.issues.length === 0 &&
-      reviews.length === findings.length && verdict === (reviews.length ? 'review' : 'clear') &&
+      items.every(f => f.level === 'review') && verdict === (items.length ? 'review' : 'clear') &&
       nodes.every(node => node.complete === true && node.checkedChannels === node.channels &&
         node.verdict === (node.findingCount ? 'review' : 'clear'))
-    const level: NoticeLevel = loss ? 'loss' : risk ? 'risk' : !consistent ? 'error' : reviews.length ? 'review' : 'clear'
+    const { level, reviews, reviewPayments } = summarizeInspection(counts, items, consistent)
     const summary = status === 'failed' ? [`全部 ${counts.nodes} 个节点读取失败，无法判断 TLC 风险。`] : [
       `节点 ${counts.nodes - counts.failedNodes}/${counts.nodes} 可读取 · 链上已核对 ${counts.checkedChannels} 条通道 · 未结 TLC ${counts.openTlcs}/${counts.tlcs}`,
       `Payment Hash ${counts.payments} 笔 · 已付未收风险 ${counts.paidAtRisk} 笔 · 疑似亏损 ${counts.possibleLoss} 笔`,
@@ -136,7 +132,7 @@ export async function buildNotification(raw: string, env: NodeJS.ProcessEnv): Pr
         rpcFailure(report, node.node, finding) + reference(finding)
       details.push({ line, count: 1 })
     }
-    if (reviews.length) summary.push(`待核实 ${reviews.length} 项，涉及 ${new Set(reviews.map(r => r.finding.paymentHash).filter(Boolean)).size} 个 Payment Hash`)
+    if (reviews) summary.push(t.inspection.reviews(reviews, reviewPayments))
     for (const [title, group] of compact) {
       const hashes = [...group.hashes]
       const refs = hashes.slice(0, 8).join('、') + (hashes.length > 8 ? ` 等 ${hashes.length} 个` : '')
