@@ -75,7 +75,7 @@ function fixture() {
   return { channels, transactions, spends }
 }
 
-async function mockRpc(t: TestContext, snapshot?: { channels: unknown[]; peers?: unknown[]; cooperative?: boolean }) {
+async function mockRpc(t: TestContext, snapshot?: { channels: unknown[]; peers?: unknown[]; cooperative?: boolean; liveFunding?: string }) {
   const { channels, transactions, spends } = fixture()
   if (snapshot?.cooperative) {
     for (const [i, args] of [...spends.keys()].entries()) {
@@ -104,7 +104,11 @@ async function mockRpc(t: TestContext, snapshot?: { channels: unknown[]; peers?:
       case 'node_info': result = { chain_hash: chainHash, version: 'test' }; break
       case 'list_channels': result = path === '/invalid' ? {} : { channels: snapshot?.channels ?? channels }; break
       case 'list_peers': result = { peers: snapshot?.peers ?? [{}] }; break
-      case 'get_live_cell': result = { status: snapshot && !snapshot.cooperative ? 'live' : 'dead' }; break
+      case 'get_live_cell': {
+        const live = snapshot?.liveFunding ? params[0].tx_hash === snapshot.liveFunding : snapshot && !snapshot.cooperative
+        result = { status: live ? 'live' : 'dead' }
+        break
+      }
       case 'get_header': result = { timestamp: hex(1699999000000) }; break
       case 'get_transaction': result = transactions.get(params[0]); break
       case 'get_transactions': result = { objects: [{ io_type: 'input', tx_hash: spends.get(params[0].script.args) }] }; break
@@ -204,6 +208,40 @@ test('check and notification clear an acknowledged pair after verifying both coo
   const unchecked = await invoke(['tlc', '--onchain', 'off', '--node', 'relay=' + url])
   assert.equal(unchecked.code, 0)
   assert.equal(unchecked.result.payments[0].routes[0].verdict, 'unverified')
+})
+
+test('CI and Discord show an upstream refund with confirmed downstream removal as info, but still ping for a payout', async t => {
+  const [upstream] = fixture().channels
+  const downstream = openChannels()[1]
+  downstream.enabled = true
+  downstream.received_tlc_balance = '0'
+  downstream.pending_tlcs[0].status = { Outbound: 'RemoveAckConfirmed' }
+  const snapshot = { channels: [upstream, downstream], peers: [{ pubkey: downstream.pubkey }], liveFunding: hash(12) }
+  const { url } = await mockRpc(t, snapshot)
+  const args = ['check', '--fail-on', 'warning', '--evidence', '--node', url, '--ckb-rpc', url + '/ckb']
+  const { code, result } = await invoke(args)
+  assert.equal(code, 0)
+  assert.equal(result.verdict, 'clear')
+  assert.equal(result.counts.upstreamRefundRemovedPayments, 1)
+  assert.equal(result.counts.findings, 0)
+  const [route] = result.payments[0].routes
+  assert.equal(route.severity, 'info')
+  assert.equal(route.verdict, 'upstreamRefundRemoved')
+  assert.equal(route.inbound.onchain.settlementTxHash, hash(31))
+  assert.equal(route.outbound.onchain.outcome, 'unknown')
+  assert.equal(route.outbound.onchain.settlementTxHash, null)
+  const notice = await buildNotification(JSON.stringify(result), { CHECK_EXIT_CODE: '0', CHECK_OUTCOME: 'success' })
+  assert.equal(notice.alert, false)
+  assert.match(notice.content, /ℹ️ 提示 · 上游已退款，下游链下已移除 1 笔/)
+  assert.doesNotMatch(notice.content, /<@|待核实|资金风险/)
+  snapshot.liveFunding = hash(99)
+  snapshot.channels[1] = { ...fixture().channels[1], pending_tlcs: downstream.pending_tlcs }
+  const loss = await invoke(args)
+  assert.equal(loss.code, 4)
+  assert.equal(loss.result.counts.possibleLoss, 1)
+  assert.equal(loss.result.counts.upstreamRefundRemovedPayments, 0)
+  const alert = await buildNotification(JSON.stringify(loss.result), { CHECK_EXIT_CODE: '4', CHECK_OUTCOME: 'failure' })
+  assert.ok(alert.alert && alert.content.includes('<@802020984097734656>'))
 })
 
 test('two acknowledged removals on live zero-balance channels complete off-chain across CLI, CI and Discord', async t => {

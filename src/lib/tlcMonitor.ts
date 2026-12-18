@@ -316,7 +316,7 @@ export type TlcAssessment = {
 
 type ForwardingEvidence =
   | { outcome: 'paid' | 'refunded' | 'forwardingEnded'; txHash: string; amount: string; isUdt: boolean }
-  | { outcome: 'offchainCompleted' | 'endsRefunded' }
+  | { outcome: 'offchainCompleted' | 'endsRefunded' | 'upstreamRefundRemoved' | 'downstreamRemoved' }
   | { outcome: 'pending' | 'locked' | 'removed' | 'awaitingTrace' | 'checkFailed' | 'unmatched' | 'tlcLookupEmpty' | 'unproven' }
 
 type Leg = { channel: MonitoredChannel; tlc: MonitoredTlc }
@@ -906,6 +906,7 @@ export type TlcRow = Leg & { assessment: TlcAssessment; check: OnchainCheck | nu
 export type PaymentVerdict =
   | 'mismatch' | 'paidUnverified' | 'upstreamRefund' | 'bothClaimed' | 'bothRefunded'
   | 'nextHopRefund' | 'endsRefunded' | 'cooperativeClosed' | 'offchainCompleted' | 'forwardingEnded' | 'tlcLookupEmpty'
+  | 'upstreamRefundRemoved' | 'downstreamRemoved'
   | 'outboundRefund' | 'received' | 'pending' | 'unverified' | 'unmatched' | 'outboundRemoved'
   | 'inboundOnly' | 'outboundOnly' | 'unknown'
 
@@ -919,6 +920,7 @@ export type PaymentRoute = {
   severity: TlcSeverity
   expiryDeltaMs: number | null
   nextHopRefund?: { node: string; channelId: string; txHash: string }
+  refundOrigin?: { node: string; channelId: string; txHash: string }
 }
 
 export type RouteChannel = {
@@ -1032,6 +1034,7 @@ function routeRank(route: PaymentRoute): number {
 function compareRoutes(a: PaymentRoute, b: PaymentRoute): number {
   const urgent = (route: PaymentRoute) => route.outbound && compareTlcRows(route.outbound, route.first) < 0 ? route.outbound : route.first
   return routeRank(b) - routeRank(a) ||
+    Number(!!a.refundOrigin) - Number(!!b.refundOrigin) ||
     Number(!!b.nextHopRefund) - Number(!!a.nextHopRefund) ||
     compareTlcRows(urgent(a), urgent(b))
 }
@@ -1041,11 +1044,14 @@ function freshTrace(check: OnchainCheck | null, scannedAt: number) {
     !check.report.truncated && check.report.steps.every(s => s.parsed && !s.revocation)
 }
 
+function peerPubkey(channel: MonitoredChannel) {
+  return channel.peerField === 'pubkey' ? channel.peer?.toLowerCase().replace(/^0x/, '') : null
+}
+
 function mutualPeers(a: MonitoredChannel, b: MonitoredChannel, nodes: Map<string, string>) {
-  const peer = (c: MonitoredChannel) => c.peerField === 'pubkey' ? c.peer?.toLowerCase().replace(/^0x/, '') : null
   const owner = nodes.get(a.nodeId)
   const other = nodes.get(b.nodeId)
-  return !!owner && !!other && owner !== other && peer(a) === other && peer(b) === owner
+  return !!owner && !!other && owner !== other && peerPubkey(a) === other && peerPubkey(b) === owner
 }
 
 function removedOnLiveChannel(row: TlcRow, scannedAt: number) {
@@ -1069,38 +1075,99 @@ function confirmedTimeout(row: TlcRow) {
 }
 
 function otherTransfersCoverBalance({ channel, tlc }: TlcRow) {
-  const locked = toBigInt(tlc.direction === 'outbound' ? channel.offeredTlcBalance : channel.receivedTlcBalance)
-  if (locked == null) return false
+  const locked = tlc.direction === 'outbound' ? channel.offeredTlcBalance : channel.receivedTlcBalance
+  if (locked == null || !/^(0x[\da-f]+|\d+)$/i.test(locked)) return false
+  const ids = new Set<string>()
   let sum = 0n
   for (const other of channel.tlcs) {
-    if (other.direction !== tlc.direction || other.progress === 'removed') continue
-    const amount = toBigInt(other.amount)
-    if (other.progress !== 'active' || !validHash(other.paymentHash) || amount == null || amount <= 0n ||
+    if (other.progress === 'removed') continue
+    if (other.direction === 'unknown') return false
+    if (other.direction !== tlc.direction) continue
+    const id = canonicalTlcId(other.id)
+    if (other.progress !== 'active' || !validTlcData(other) || id == null || ids.has(id) ||
         other.paymentHash.toLowerCase() === tlc.paymentHash.toLowerCase()) return false
-    sum += amount
+    ids.add(id)
+    sum += BigInt(other.amount)
   }
-  return locked === sum
+  return BigInt(locked) === sum
 }
 
-function correlateRefunds(group: PaymentGroup, nodes: Map<string, string>, scannedAt: number) {
+function mirrorRoute(group: PaymentGroup, outbound: TlcRow, nodes: Map<string, string>) {
+  const shared = checkKeyOf(outbound.channel)
+  const id = canonicalTlcId(outbound.tlc.id)
+  if (!shared || id == null) return null
+  const mirrors = group.routes.filter(({ inbound: other }) => other &&
+    other.channel.nodeId !== outbound.channel.nodeId && checkKeyOf(other.channel) === shared &&
+    other.channel.channelId.toLowerCase() === outbound.channel.channelId.toLowerCase() &&
+    canonicalTlcId(other.tlc.id) === id)
+  const other = mirrors[0]?.inbound
+  if (mirrors.length !== 1 || !other || !mutualPeers(outbound.channel, other.channel, nodes) ||
+      outbound.tlc.expiryMs == null || outbound.tlc.expiryMs !== other.tlc.expiryMs ||
+      toBigInt(outbound.tlc.amount) == null || toBigInt(outbound.tlc.amount) !== toBigInt(other.tlc.amount) ||
+      outbound.channel.isUdt !== other.channel.isUdt) return null
+  return mirrors[0]
+}
+
+function removedDownstreamPath(
+  root: PaymentRoute, group: PaymentGroup, nodes: Map<string, string>, scan: TlcMonitorScan,
+  byChannel: ReturnType<typeof indexChannels>,
+) {
+  const start = root.inbound
+  if (!start || !confirmedTimeout(start) || !isForceClosePhase(start.channel.phase) ||
+      group.rows.some(row => row.channel.chainHash === start.channel.chainHash && settlementOutcome(row) === 'paid')) return null
+  const path: { route: PaymentRoute; inbound: TlcRow }[] = []
+  const seen = new Set([checkKeyOf(start.channel)])
+  const released = (row: TlcRow) => removedOnLiveChannel(row, scan.scannedAt) && otherTransfersCoverBalance(row)
+  let route = root
+  while (route.inbound && route.outbound) {
+    const { inbound, outbound } = route
+    const channel = outbound.channel
+    const funding = checkKeyOf(channel)
+    if (!funding || seen.has(funding) || !nodes.has(channel.nodeId) || !consistentForward(inbound, outbound) ||
+        ![inbound, outbound].every(row => validTlcData(row.tlc) &&
+          byChannel.get(channelKey(row.channel, row.channel.channelId)) === row.channel) || !released(outbound)) return null
+    seen.add(funding)
+    path.push({ route, inbound })
+    const peers = scan.channels.filter(c => c !== channel && (checkKeyOf(c) === funding ||
+      (c.chainHash === channel.chainHash && c.channelId.toLowerCase() === channel.channelId.toLowerCase())))
+    if (!peers.length) {
+      const peer = peerPubkey(channel)
+      const monitored = channel.peerName || (peer && scan.nodes.some(n =>
+        n.chainHash?.toLowerCase() === channel.chainHash?.toLowerCase() && n.pubkey?.toLowerCase().replace(/^0x/, '') === peer))
+      return monitored ? null : path
+    }
+    const next = mirrorRoute(group, outbound, nodes)
+    if (peers.length !== 1 || next?.verdict !== 'unverified' || !next.inbound || !released(next.inbound) ||
+        toBigInt(channel.offeredTlcBalance) !== toBigInt(next.inbound.channel.receivedTlcBalance)) return null
+    route = next
+  }
+  return null
+}
+
+function correlateRefunds(
+  group: PaymentGroup, nodes: Map<string, string>, scan: TlcMonitorScan, byChannel: ReturnType<typeof indexChannels>,
+) {
+  const { scannedAt } = scan
   for (const route of group.routes) {
     const { inbound, outbound } = route
     if (route.verdict !== 'upstreamRefund' || !inbound || !outbound ||
         !freshTrace(inbound.check, scannedAt) || !removedOnLiveChannel(outbound, scannedAt)) continue
-    const shared = checkKeyOf(outbound.channel)
-    const id = canonicalTlcId(outbound.tlc.id)
-    if (!shared || id == null) continue
-    const mirrors = group.routes.filter(({ inbound: other }) => other &&
-      other.channel.nodeId !== outbound.channel.nodeId && checkKeyOf(other.channel) === shared &&
-      other.channel.channelId.toLowerCase() === outbound.channel.channelId.toLowerCase() &&
-      canonicalTlcId(other.tlc.id) === id)
-    if (mirrors.length !== 1) continue
-    const { inbound: other, outbound: end } = mirrors[0]
+    const removed = removedDownstreamPath(route, group, nodes, scan, byChannel)
+    if (removed && inbound.assessment.settledTxHash) {
+      const origin = { node: inbound.channel.nodeName, channelId: inbound.channel.channelId, txHash: inbound.assessment.settledTxHash }
+      for (const { route: hop, inbound: leg } of removed) {
+        hop.verdict = hop === route ? 'upstreamRefundRemoved' : 'downstreamRemoved'
+        hop.severity = 'info'
+        leg.assessment.forwarding = { outcome: hop.verdict }
+        if (hop !== route) hop.refundOrigin = origin
+      }
+      continue
+    }
+    const mirror = mirrorRoute(group, outbound, nodes)
+    if (!mirror) continue
+    const { inbound: other, outbound: end } = mirror
     if (!other || !end || !removedOnLiveChannel(other, scannedAt) || !freshTrace(end.check, scannedAt) ||
-        !mutualPeers(outbound.channel, other.channel, nodes) ||
-        outbound.tlc.expiryMs == null || outbound.tlc.expiryMs !== other.tlc.expiryMs ||
-        toBigInt(outbound.tlc.amount) == null || toBigInt(outbound.tlc.amount) !== toBigInt(other.tlc.amount) ||
-        outbound.channel.isUdt !== other.channel.isUdt || settlementOutcome(end) !== 'refundedToUs' ||
+        settlementOutcome(end) !== 'refundedToUs' ||
         !end.assessment.settledTxHash || checkKeyOf(end.channel) === checkKeyOf(inbound.channel)) continue
     route.nextHopRefund = {
       node: end.channel.nodeName, channelId: end.channel.channelId, txHash: end.assessment.settledTxHash,
@@ -1111,7 +1178,7 @@ function correlateRefunds(group: PaymentGroup, nodes: Map<string, string>, scann
         toBigInt(outbound.channel.offeredTlcBalance) === toBigInt(other.channel.receivedTlcBalance)) {
       route.verdict = 'endsRefunded'
       route.severity = maxSeverity(inbound.assessment.severity, outbound.assessment.severity)
-      mirrors[0].severity = maxSeverity(other.assessment.severity, end.assessment.severity)
+      mirror.severity = maxSeverity(other.assessment.severity, end.assessment.severity)
       inbound.assessment.forwarding = { outcome: 'endsRefunded' }
       continue
     }
@@ -1202,7 +1269,7 @@ function buildPaymentGroups(
     if (upstream && downstream) confirmClearedForward(upstream, downstream, scan.scannedAt)
   }
   for (const group of groups.values()) {
-    if (validHash(group.hash)) correlateRefunds(group, nodes, scan.scannedAt)
+    if (validHash(group.hash)) correlateRefunds(group, nodes, scan, byChannel)
     for (const route of group.routes) {
       const { first, inbound, outbound } = route
       if (route.verdict === 'unverified' && inbound && outbound && nodes.has(first.channel.nodeId) &&

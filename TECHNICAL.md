@@ -158,7 +158,11 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
 
 对唯一配对的转发，两条独立通道均为 `ChannelReady`、本轮 funding 检查均为 `fundingLive`、双向 TLC 锁定余额均为零且两侧都已 `RemoveAckConfirmed` 时，标为 `offchainCompleted`。两侧收付结果仍为 `unknown`。这条规则和下方的 `endsRefunded` 都要求资产类别一致、入站金额不小于出站金额且到期更晚。
 
-上游已退款且中间 TLC 仍可见时，`correlateRefunds` 按跨节点凭据关联下一跳。相邻节点须互认公钥，共享同一链、funding outpoint、通道 ID，且双方已确认移除的 TLC 的 ID、完整支付哈希、金额、资产类别和到期时间一致。中间通道本轮 funding 必须存活，下一跳须有唯一配对的出站超时退款凭据。过期或冲突证据不能降低风险级别。
+上游已退款且中间 TLC 仍可见时，`correlateRefunds` 按跨节点凭据关联下一跳。相邻节点须互认公钥，共享同一链、funding outpoint、通道 ID，且双方已确认移除的 TLC 的 ID、完整支付哈希、金额、资产类别和到期时间一致。中间通道本轮 funding 必须存活。过期或冲突证据不能降低风险级别。
+
+`removedDownstreamPath` 从已确认链上超时退款的入站开始，逐跳核对本次扫描可见的下游转发。每跳的入站金额不得低于出站，入站到期更晚，资产类别一致。下游 TLC 必须处于 `RemoveAckConfirmed`，通道为 `ChannelReady`，本轮确认 funding 存活。各方向相关的锁定余额须与其他支付的活动 TLC 金额之和相等，共享通道两侧须一致。已监控对端缺少对应记录、重复路径、数据不完整或同链同哈希已有出站付款凭据时，不应用该提示。
+
+整条可见路径通过后，首跳标为 `upstreamRefundRemoved`，后续跳标为 `downstreamRemoved`，级别均为 `info`。后续跳的 `refundOrigin` 指向首跳的上游退款交易。保留每笔链下 TLC 的实际收付结果为 `unknown`。网页和 Discord 通过 `counts.upstreamRefundRemovedPayments` 按 Payment Hash 计一次提示，不加入 `findings`。此判定使用当前快照和链上凭据，不依赖历史通道余额变化。
 
 两端强关交易均已确认，且中间通道出站与对端入站锁定余额相同、双方均能用其他支付的活动 TLC 完全解释该余额时，上一跳标为 `endsRefunded`，下一跳保留 `outboundRefund`。中间 TLC 没有本地退款凭据，历史收付结果仍为 `unknown`。余额缺失或无法核实时保留 `nextHopRefund` 待核实。网页、CLI 与 CI 均按 Payment Hash 分别统计正常标记，同一哈希下的其他转发仍独立判定。
 
