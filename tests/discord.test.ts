@@ -155,7 +155,8 @@ test('review-only CI groups findings by relay and reason without pinging or decl
     level: 'review', reason: 'unmatched', paymentHash: '0x' + prefix.repeat(32),
   }))
   const review = {
-    ...data, verdict: 'review', counts: { ...data.counts, findings: 3, awaitingHtlcs: 1 },
+    ...data, verdict: 'review', counts: { ...data.counts, findings: 3, awaitingHtlcs: 1,
+      distantInboundDisconnects: 8, possibleTlcWaits: 7 },
     nodes: [{ ...data.nodes[0], verdict: 'review', findingCount: 3, findings }],
   }
   const notification = await buildNotification(JSON.stringify(review), success)
@@ -164,7 +165,10 @@ test('review-only CI groups findings by relay and reason without pinging or decl
   assert.equal(notification.alert, false)
   assert.deepEqual(payload.allowed_mentions, { parse: [] })
   assert.match(payload.content, /🟡.*待核实/)
+  assert.match(payload.content, /ℹ️ 提示/)
   assert.match(payload.content, /等待未到期 HTLC/)
+  assert.match(payload.content, /8 笔入站 TLC 对端断连/)
+  assert.match(payload.content, /7 条强关通道疑似等待 TLC 到期/)
   assert.match(payload.content, /转发未匹配 × 3/)
   assert.match(payload.content, /涉及 2 个 Payment Hash/)
   assert.doesNotMatch(payload.content, /正常|@/)

@@ -157,6 +157,11 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 | 🟡 待核实摘要 | 巡检完整，仅有转发不匹配、收付结果未知等待核实记录 | 否 | 通过 |
 | 🟢 巡检正常 | 巡检完整且未发现风险，含默认按已处理展示的空查询及正常等待 HTLC 的强关通道 | 否 | 通过 |
 
+以下两种情况在网页和 Discord 中仅作提示，计入未结 TLC，单独出现时不触发 @。每轮巡检重新判断，默认要求距到期超过 220 分钟（安全窗口 160 分钟加提前预警 60 分钟）。进入窗口后，若断连或结算停滞仍持续，恢复警告。CI 每 4 小时运行，可能在到期后才观察到变化。
+
+- 入站 TLC 的对端断连，通道已启用且本轮确认 funding 仍存活。同一节点、同一链、同一 Payment Hash 已有下游付款凭据时保留警告。出站断连照常警告。
+- 强关已过领取宽限期，原始 commitment cell 仍存活，链上尚无结算记录，Fiber 返回的未移除 TLC 全部活跃且远未到期。显示「疑似等待 TLC 到期」，与链上已确认有未到期 HTLC 的通道分别统计。本方余额超时未领取、已付未收等风险仍独立告警。
+
 网页和 Discord 分别统计「两端已退款，中间 TLC 已移除」「链下处理完成」和「TLC 查询为空」。运行 `./fiber-monitor check --evidence` 可查看 `counts.endsRefundedPayments`、`counts.offchainCompletedPayments`、`counts.emptyTlcPayments` 和每条转发的 `verdict`。每类按 Payment Hash 去重，同一笔支付的其他风险仍单独上报。
 
 读取不完整、配置错误、执行或归档失败会单独报告巡检异常，提醒用户 `802020984097734656` 并使工作流失败。投递失败也会使工作流失败。消息优先展示紧急支付的完整 Payment Hash 和通道信息，待核实项按节点和原因合并。
@@ -264,7 +269,7 @@ Agent 先读 `status` 判断本次数据是否完整，再读 `verdict` 和 `nod
 
 ### 链上检查与退出码
 
-`--onchain auto` 默认检查进行中的强关通道、唯一配对转发中已结算的强关通道、已确认移除的链下 TLC 所在通道、满足移除确认和零锁定余额条件的协商关闭通道，以及两端唯一指向已清理中间 TLC 的候选转发路径。精确哈希查询或一侧确认移除且关联 TLC 查询为空时，均检查两端的 funding cell。`tlc --onchain all` 覆盖全部强关通道、所有 TLC 所在通道以及它们引用的转发通道。`force-close --onchain all` 仅核对强关通道。`--onchain off` 只读取 Fiber，此时已付未收风险为零也无法排除链上风险。主网和测试网默认使用内置公共 CKB RPC，会发送追踪所需的交易哈希、outpoint 和锁脚本。自定义链或需要指定单链 RPC 时传入 `--ckb-rpc URL`。默认每个 RPC 10 秒超时，可用 `--timeout-ms` 调整。安全窗口默认为 160 分钟，可用 `--window-minutes` 调整。
+`--onchain auto` 默认检查进行中的强关通道、存在活动入站 TLC 且对端断连的就绪通道、唯一配对转发中已结算的强关通道、已确认移除的链下 TLC 所在通道、满足移除确认和零锁定余额条件的协商关闭通道，以及两端唯一指向已清理中间 TLC 的候选转发路径。精确哈希查询或一侧确认移除且关联 TLC 查询为空时，均检查两端的 funding cell。`tlc --onchain all` 覆盖全部强关通道、所有 TLC 所在通道以及它们引用的转发通道。`force-close --onchain all` 仅核对强关通道。`--onchain off` 只读取 Fiber，此时已付未收风险为零也无法排除链上风险。主网和测试网默认使用内置公共 CKB RPC，会发送追踪所需的交易哈希、outpoint 和锁脚本。自定义链或需要指定单链 RPC 时传入 `--ckb-rpc URL`。默认每个 RPC 10 秒超时，可用 `--timeout-ms` 调整。安全窗口默认为 160 分钟，可用 `--window-minutes` 调整。
 
 除帮助外，正常执行向标准输出写入一份 `schemaVersion: 1` 的 JSON。默认单行，`--pretty` 可缩进。参数或配置错误向标准错误输出 JSON。Agent 应同时读取退出码和输出，部分失败时仍有可用数据。
 

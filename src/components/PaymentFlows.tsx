@@ -4,7 +4,7 @@ import { copyToClipboard } from '../lib/clipboard'
 import { shorten } from '../lib/format'
 import { useT, type Translations } from '../lib/i18n'
 import type { InspectionFinding, TlcInspection } from '../lib/tlcInspection'
-import { processingNotes, summarizeInspection } from '../lib/inspectionSummary'
+import { inspectionNotes, summarizeInspection } from '../lib/inspectionSummary'
 import {
   checkKeyOf, formatDurationShort, isAttention, isForceClosePhase, isOnchainTlcPhase,
   matchesPaymentFilter, paymentFilters, settlementOutcome, type PaymentFilter,
@@ -55,6 +55,7 @@ function chainLabel(row: TlcRow, t: Translations): string {
   if (outcome !== 'unknown') return t.flow[outcome]
   if (assessment.reasons.includes('commitmentMissing')) return t.fcResultLabels.commitmentMissing
   if (assessment.reasons.includes('notInCommitment')) return t.tlcReasonLabels.notInCommitment
+  if (assessment.reasons.includes('possibleTlcWait')) return t.fcResultLabels.possibleTlcWait
   if (!check?.report) return channelChainLabel(channel, check, t)
   switch (check.report.status) {
     case 'settling': return assessment.reasons.includes('awaitingDelay') ? t.fcResultLabels.awaitingDelay : t.fcResultLabels.awaitingSettlement
@@ -172,12 +173,14 @@ function LegView({ row, expanded, onTrace, route }: SideProps & { row: TlcRow; r
   const left = assessment.timeLeftMs
   const side = tlc.direction === 'inbound' ? t.flow.up : tlc.direction === 'outbound' ? t.flow.down : t.flow.unknown
   const attention = isAttention(assessment.severity)
+  const inboundOffline = assessment.reasons.includes('inboundPeerOffline')
+  const possibleWait = assessment.reasons.includes('possibleTlcWait')
   const onchain = isOnchainTlcPhase(assessment.phase)
   const removalConfirmed = route.severity === 'ok' && tlc.progress === 'removed'
   const reasons = assessment.reasons.map(reason =>
     assessment.forwarding?.outcome === 'paid' && reason.startsWith('inbound') ? t.flow.verifyIncome : t.tlcReasonLabels[reason])
   return (
-    <div className="flowLeg" data-level={assessment.severity}>
+    <div className="flowLeg" data-level={assessment.severity} data-monitoring={inboundOffline || possibleWait}>
       <div className="flowSide">
         <strong>{side}</strong>
         <Peer channel={channel} completed={route.verdict === 'cooperativeClosed'} />
@@ -207,7 +210,8 @@ function LegView({ row, expanded, onTrace, route }: SideProps & { row: TlcRow; r
       {assessment.phase === 'onchainSettling' && !assessment.resolved && assessment.claimableAt != null && (
         <span className="smallNote">{t.flow.claim} {new Date(assessment.claimableAt).toLocaleString()}</span>
       )}
-      {attention && <div className="flowReason">{reasons.join(' · ')}</div>}
+      {(attention || (!expanded && inboundOffline)) &&
+        <div className="flowReason">{reasons.join(' · ')}</div>}
       {expanded && <Evidence row={row} onTrace={onTrace} />}
     </div>
   )
@@ -350,7 +354,7 @@ function InspectionSummary({ result, onSelect, onCloses, defaultExpanded }: Insp
   const [expanded, setExpanded] = useState(defaultExpanded)
   const { counts } = result
   const summary = summarizeInspection(counts, result.nodes.flatMap(node => node.findings), result.complete)
-  const notes = processingNotes(counts, labels)
+  const { processed, monitoring } = inspectionNotes(counts, labels)
   const nodes = showAll ? result.nodes : result.nodes.slice(0, 5)
   return (
     <section className="inspectionPanel" data-verdict={result.verdict}>
@@ -369,10 +373,10 @@ function InspectionSummary({ result, onSelect, onCloses, defaultExpanded }: Insp
           {expanded ? labels.hideDetails : labels.showDetails}
         </button>
       </header>
-      {(summary.reviews > 0 || counts.awaitingHtlcs > 0 || notes.length > 0) && <div className="inspectionFoot">
+      {(summary.reviews > 0 || processed.length > 0 || monitoring.length > 0) && <div className="inspectionFoot">
         {summary.reviews > 0 && <span>{labels.reviews(summary.reviews, summary.reviewPayments)}</span>}
-        {notes.map(note => <span key={note}>{note}</span>)}
-        {counts.awaitingHtlcs > 0 && <span>{labels.awaiting(counts.awaitingHtlcs)}</span>}
+        {monitoring.map(note => <span key={note} data-level="info">{note}</span>)}
+        {processed.map(note => <span key={note}>{note}</span>)}
       </div>}
       {expanded && nodes.map((node, index) => (
         <div className="inspectionNode" key={node.node + index} data-verdict={node.verdict}>

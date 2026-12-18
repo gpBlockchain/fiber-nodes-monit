@@ -3,15 +3,20 @@ import type { InspectionFinding, TlcInspection } from './tlcInspection'
 
 export type NoticeLevel = 'loss' | 'risk' | 'review' | 'clear' | 'error'
 
-export function processingNotes(counts: TlcInspection['counts'], labels: Translations['inspection']) {
-  const notes: string[] = []
-  const add = (count: number, format: (n: number) => string) => {
-    if (Number.isSafeInteger(count) && count > 0) notes.push(format(count))
-  }
-  add(counts.endsRefundedPayments, labels.endsRefunded)
-  add(counts.offchainCompletedPayments, labels.offchainCompleted)
-  add(counts.emptyTlcPayments, labels.emptyTlc)
-  return notes
+export function inspectionNotes(counts: TlcInspection['counts'], labels: Translations['inspection']) {
+  const note = (count: number, format: (n: number) => string) =>
+    Number.isSafeInteger(count) && count > 0 ? format(count) : ''
+  const processed = [
+    note(counts.endsRefundedPayments, labels.endsRefunded),
+    note(counts.offchainCompletedPayments, labels.offchainCompleted),
+    note(counts.emptyTlcPayments, labels.emptyTlc),
+  ].filter(Boolean)
+  const monitoring = [
+    note(counts.distantInboundDisconnects, labels.distantInboundDisconnects),
+    note(counts.possibleTlcWaits, labels.possibleTlcWaits),
+    note(counts.awaitingHtlcs, labels.awaiting),
+  ].filter(Boolean)
+  return { processed, monitoring }
 }
 
 export function summarizeInspection(

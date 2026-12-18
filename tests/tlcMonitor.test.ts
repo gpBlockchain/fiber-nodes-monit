@@ -733,6 +733,83 @@ test('unrelated risks for the same hash count once, without losing a single TLC'
   assert.ok(payments[0].routes.every(route => !route.inbound))
 })
 
+test('before the first settlement, only a fresh live commitment with distant active TLCs suggests a wait', () => {
+  const horizon = windowMs + WARNING_LEAD_MS
+  const incoming = { ...pending({ Inbound: 'AnnounceWaitAck' }, horizon + 1), payment_hash: fundingHash }
+  const outgoing = { ...pending({ Outbound: 'Committed' }, horizon * 2), payment_hash: closeHash }
+  const channel = nodeChannel(closed('UNCOOPERATIVE_LOCAL'), [incoming, outgoing])
+  const scan = { scannedAt: now, channels: [channel], nodes: [
+    { nodeId: channel.nodeId, nodeName: channel.nodeName, ok: true, chainHash: 'chain', channelCount: 1, error: null },
+  ] }
+  const report = { ...reportAfterClaim('0xFF'), steps: [], remaining: null,
+    liveCell: { txHash: closeHash, index: 0, capacity: '9999999999' } }
+  const read = (value = check(report), time = now) => {
+    const checks = { [checkKeyOf(channel)!]: value }
+    const data = buildTlcMonitorData(scan, checks, time, windowMs)
+    return { data, inspection: inspectTlcSafety(scan, checks, data), close: data.forceCloseRows[0].assessment }
+  }
+  const { data, inspection, close } = read()
+  assert.equal(inspection.verdict, 'clear')
+  assert.equal(inspection.counts.possibleTlcWaits, 1)
+  assert.equal(inspection.counts.awaitingHtlcs, 0)
+  assert.equal(inspection.counts.findings, 0)
+  assert.equal(close.result, 'possibleTlcWait')
+  assert.equal(close.severity, 'info')
+  assert.equal(close.pendingHtlcs, 0)
+  assert.equal(close.lastHtlcExpiryMs, null)
+  assert.ok(data.tlcRows.every(row => !row.assessment.resolved && row.assessment.reasons.includes('possibleTlcWait')))
+  assert.equal(read(check(report), now + 1).close.result, 'settlementNotStarted')
+  assert.equal(read(check(report), now + horizon + 2).inspection.verdict, 'warning')
+  assert.equal(read(check(report), now + horizon * 3).inspection.verdict, 'danger')
+  for (const invalid of [
+    { ...check(report), checkedAt: now - 1 }, check({ ...report, truncated: true }),
+    check({ ...report, liveCell: null }), check({ ...report, commitmentTxStatus: 'unknown' }),
+    check({ ...report, liveCell: { ...report.liveCell, txHash: fundingHash } }),
+  ]) {
+    assert.equal(read(invalid).close.result, 'settlementNotStarted')
+  }
+  const [first] = channel.tlcs
+  for (const tlcs of [[], [{ ...first, progress: 'removed' as const }], [{ ...first, progress: 'removing' as const }],
+    [{ ...first, paymentHash: 'bad' }], [{ ...first, expiryMs: null }], [{ ...first, direction: 'unknown' as const }]]) {
+    channel.tlcs = tlcs
+    assert.equal(read().close.result, 'settlementNotStarted')
+    assert.equal(read().inspection.counts.possibleTlcWaits, 0)
+  }
+})
+
+test('a disconnected inbound still warns when the same node paid downstream with or without forwarding IDs', () => {
+  const { inbound, outbound, channels, report } = forwardingPair()
+  inbound.peerConnected = false
+  inbound.enabled = true
+  inbound.tlcs[0].expiryMs = now + windowMs + WARNING_LEAD_MS + 1
+  report.steps[0].unlocks[0].kind = 'htlcPreimage'
+  const scan = { scannedAt: now, channels, nodes: [
+    { nodeId: inbound.nodeId, nodeName: inbound.nodeName, ok: true, chainHash: 'chain', channelCount: 2, error: null },
+  ] }
+  const checks = {
+    [checkKeyOf(inbound)!]: check({ ...report, status: 'fundingLive', steps: [] }),
+    [checkKeyOf(outbound)!]: check(report),
+  }
+  for (const linked of [true, false]) {
+    if (!linked) for (const c of channels) {
+      c.tlcs[0].forwardingChannelId = null
+      c.tlcs[0].forwardingTlcId = null
+    }
+    const data = buildTlcMonitorData(scan, checks, now, windowMs)
+    const result = inspectTlcSafety(scan, checks, data)
+    assert.equal(result.verdict, 'warning')
+    assert.equal(result.counts.distantInboundDisconnects, 0)
+    assert.ok(result.nodes[0].findings.some(f => f.reason === 'peerDisconnected'))
+    if (linked) assert.ok(result.nodes[0].findings.some(f => f.reason === 'paidUnverified'))
+  }
+  inbound.phase = 'settling'
+  checks[checkKeyOf(inbound)!] = check({ ...reportAfterClaim('0xFF'), steps: [], remaining: null,
+    liveCell: { txHash: closeHash, index: 0, capacity: '9999999999' } })
+  const result = inspectTlcSafety(scan, checks, buildTlcMonitorData(scan, checks, now, windowMs))
+  assert.equal(result.counts.possibleTlcWaits, 0)
+  assert.ok(result.nodes[0].findings.some(f => f.reason === 'settlementNotStarted'))
+})
+
 test('a future HTLC defers the balance warning while independent expiry and settlement checks stay active', () => {
   const channel = nodeChannel(closed('UNCOOPERATIVE_REMOTE'))
   const report = reportAfterClaim('0xFE')

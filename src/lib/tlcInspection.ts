@@ -1,6 +1,6 @@
 import type { CommitmentSettlementReport } from './ckb'
 import {
-  checkKeyOf, isAttention, isForceClosePhase, settlementOutcome,
+  checkKeyOf, isAttention, isForceClosePhase, positiveAmount, settlementOutcome, validTlcData,
   type ForceCloseResult, type OnchainCheck, type PaymentRoute, type PaymentVerdict, type TlcMonitorData,
   type TlcMonitorScan, type TlcReason, type TlcRow,
 } from './tlcMonitor'
@@ -44,10 +44,6 @@ type NodeInspection = {
   channels: number
   checkedChannels: number
   findings: InspectionFinding[]
-}
-
-function positiveAmount(value: string) {
-  return /^(0x[\da-f]+|\d+)$/i.test(value) && BigInt(value) > 0n
 }
 
 function paymentRef(row: TlcRow) {
@@ -127,8 +123,7 @@ export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, On
     const node = results.get(c.nodeId)!
     node.tlcs++
     const ref = paymentRef(row)
-    if (!/^0x[\da-f]{64}$/i.test(tlc.paymentHash) || !tlc.code || !positiveAmount(tlc.amount) ||
-        tlc.direction === 'unknown' || tlc.expiryMs == null || !/^(0x[\da-f]+|\d+)$/i.test(tlc.id)) {
+    if (!validTlcData(tlc)) {
       flag(c.nodeId, { ...ref, level: 'incomplete', reason: 'tlcDataMissing' })
     }
     if (isAttention(a.severity)) {
@@ -138,7 +133,9 @@ export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, On
     if (a.resolved) continue
     node.openTlcs++
     if (!isForceClosePhase(c.phase)) {
-      if (c.peerConnected === false) flag(c.nodeId, { ...ref, level: 'warning', reason: 'peerDisconnected' })
+      if (c.peerConnected === false && !a.reasons.includes('inboundPeerOffline')) {
+        flag(c.nodeId, { ...ref, level: 'warning', reason: 'peerDisconnected' })
+      }
       if (c.enabled === false) flag(c.nodeId, { ...ref, level: 'review', reason: 'channelDisabled' })
       if (c.enabled == null || (c.peerConnected == null && !peerFailures.has(c.nodeId))) {
         flag(c.nodeId, { ...ref, level: 'incomplete', reason: 'channelDataMissing' })
@@ -196,6 +193,8 @@ export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, On
       checkedChannels,
       unclaimedShannons: data.counts.unclaimedShannons.toString(),
       awaitingHtlcs: data.forceCloseRows.filter(row => row.assessment.result === 'awaitingHtlcs').length,
+      possibleTlcWaits: data.forceCloseRows.filter(row => row.assessment.result === 'possibleTlcWait').length,
+      distantInboundDisconnects: data.tlcRows.filter(row => row.assessment.reasons.includes('inboundPeerOffline')).length,
     },
     checkedChannels, channels: scan.channels.length, nodes,
   }
