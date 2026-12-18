@@ -58,6 +58,7 @@ function payment(group: PaymentGroup) {
       node: route.first.channel.nodeName, chainHash: route.first.channel.chainHash,
       severity: route.severity, verdict: route.verdict, expiryDeltaMs: route.expiryDeltaMs,
       nextHopRefund: route.nextHopRefund,
+      refundOrigin: route.refundOrigin,
       upstreamChannel: routeChannel(route.upstreamChannel), downstreamChannel: routeChannel(route.downstreamChannel),
       inbound: leg(route.inbound), outbound: leg(route.outbound),
       unknown: route.first.tlc.direction === 'unknown' ? leg(route.first) : undefined,

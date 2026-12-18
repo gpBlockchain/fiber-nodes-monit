@@ -162,7 +162,9 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 - 入站 TLC 的对端断连，通道已启用且本轮确认 funding 仍存活。同一节点、同一链、同一 Payment Hash 已有下游付款凭据时保留警告。出站断连照常警告。
 - 强关已过领取宽限期，原始 commitment cell 仍存活，链上尚无结算记录，Fiber 返回的未移除 TLC 全部活跃且远未到期。显示「疑似等待 TLC 到期」，与链上已确认有未到期 HTLC 的通道分别统计。本方余额超时未领取、已付未收等风险仍独立告警。
 
-网页和 Discord 分别统计「两端已退款，中间 TLC 已移除」「链下处理完成」和「TLC 查询为空」。运行 `./fiber-monitor check --evidence` 可查看 `counts.endsRefundedPayments`、`counts.offchainCompletedPayments`、`counts.emptyTlcPayments` 和每条转发的 `verdict`。每类按 Payment Hash 去重，同一笔支付的其他风险仍单独上报。
+「上游已退款，下游链下已移除」为蓝色提示，单独出现时不触发 @。上游须有已确认的链上超时退款交易，可见下游各跳须确认移除，且该方向的锁定金额能全部归到其他支付。若已监控的下一跳缺少记录、证据冲突或仍有无法解释的锁定，保留警告。提示只说明本笔已解除锁定，链下历史收付结果仍未知。
+
+运行 `./fiber-monitor check --evidence` 可查看各跳的 `verdict` 和凭据。`counts.upstreamRefundRemovedPayments` 统计这类提示，另有 `counts.endsRefundedPayments`、`counts.offchainCompletedPayments` 和 `counts.emptyTlcPayments`。网页和 Discord 每类按 Payment Hash 去重，同一笔支付的其他风险仍单独上报。
 
 读取不完整、配置错误、执行或归档失败会单独报告巡检异常，提醒用户 `802020984097734656` 并使工作流失败。投递失败也会使工作流失败。消息优先展示紧急支付的完整 Payment Hash 和通道信息，待核实项按节点和原因合并。
 
@@ -258,6 +260,7 @@ Agent 先读 `status` 判断本次数据是否完整，再读 `verdict` 和 `nod
 | `forwardingEnded` | 下游已退款，转发已结束。相邻节点唯一指向同一条已清理的中间 TLC，入站已确认移除，上游和中间通道均无锁定余额，末端链上超时退款已确认。该项不进入待核实列表 |
 | `tlcLookupEmpty` | TLC 查询为空，默认已处理。可见一侧已确认移除，另一侧通道查询成功但未返回对应 TLC，链上未发现相反证据。仅作正常标记，不推断历史付款成功、失败或退款 |
 | `endsRefunded` | 两端已退款，中间 TLC 已移除。上游与末端均已链上超时退款，中间通道双方确认移除且该方向锁定余额为零或可由其他支付完全解释。该项正常，历史收付结果未知 |
+| `upstreamRefundRemoved` / `downstreamRemoved` | 上游已退款，下游链下已移除。首个中转节点保留上游链上退款凭据，后续中转节点通过 `refundOrigin` 引用该交易。链下各跳的 `onchain.outcome` 保留 `unknown` |
 | `offchainCompleted` | 链下处理完成。两侧 TLC 已确认移除，两条通道均为 `ChannelReady`、Funding 存活且双向锁定余额均为零。该项正常，历史收付结果未知 |
 | `nextHopRefund` | 上游和下一跳均有退款凭据，但中间通道余额或其他转发证据不足，仍待核实 |
 | `cooperativeClosed` | 已处理完成。唯一配对的两侧 TLC 均为 `RemoveAckConfirmed`，两条通道的收发 TLC 锁定余额均为零，且 Fiber 和本次链上查询均确认协商关闭。该项不进入待核实列表 |

@@ -176,7 +176,8 @@ function LegView({ row, expanded, onTrace, route }: SideProps & { row: TlcRow; r
   const inboundOffline = assessment.reasons.includes('inboundPeerOffline')
   const possibleWait = assessment.reasons.includes('possibleTlcWait')
   const onchain = isOnchainTlcPhase(assessment.phase)
-  const removalConfirmed = route.severity === 'ok' && tlc.progress === 'removed'
+  const removalConfirmed = tlc.progress === 'removed' && (route.severity === 'ok' ||
+    route.verdict === 'upstreamRefundRemoved' || route.verdict === 'downstreamRemoved')
   const reasons = assessment.reasons.map(reason =>
     assessment.forwarding?.outcome === 'paid' && reason.startsWith('inbound') ? t.flow.verifyIncome : t.tlcReasonLabels[reason])
   return (
@@ -277,6 +278,9 @@ function RouteView({ route, expanded, onTrace }: SideProps & { route: PaymentRou
         {expanded && verdict === 'cooperativeClosed' && <span>{t.flow.completedNote}</span>}
         {expanded && verdict === 'offchainCompleted' && <span>{t.flow.offchainNote}</span>}
         {expanded && verdict === 'endsRefunded' && <span>{t.flow.endsRefundedNote}</span>}
+        {expanded && (verdict === 'upstreamRefundRemoved' || verdict === 'downstreamRemoved') &&
+          <span>{t.flow.refundRemovedNote}</span>}
+        {expanded && route.refundOrigin && <span>{route.refundOrigin.node} · {t.flow.upstreamRefundTx} <FlowHash value={route.refundOrigin.txHash} /></span>}
         {route.nextHopRefund && <span>{route.nextHopRefund.node} · {t.flow.tx} <FlowHash value={route.nextHopRefund.txHash} /></span>}
         {atRisk && outbound && <b className="flowPaid">{t.flow.atRisk} {formatChannelAmount(outbound.tlc.amount, outbound.channel.isUdt)}</b>}
         {expiryDeltaMs != null && <span title={t.flow.deltaHint}>{t.flow.delta} {delta}</span>}

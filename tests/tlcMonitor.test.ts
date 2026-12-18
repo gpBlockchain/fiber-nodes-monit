@@ -923,6 +923,94 @@ test('the shared channel may lock funds only for other payments with balances ac
   assert.equal(p.read().inspection.counts.endsRefundedPayments, 0)
 })
 
+function refundedWithRemovals() {
+  const p = twoRelays()
+  p.out.offeredTlcBalance = p.incoming.receivedTlcBalance = '0'
+  const { end } = p
+  end.phase = 'offchain'
+  end.stateName = 'ChannelReady'
+  end.initiator = null
+  end.peerConnected = end.enabled = true
+  end.tlcs[0].progress = 'removed'
+  end.tlcs[0].code = 'RemoveAckConfirmed'
+  end.tlcs[0].status = { Outbound: 'RemoveAckConfirmed' }
+  end.tlcs.push(nodeChannel('ChannelReady', [{
+    ...pending({ Outbound: 'Committed' }, windowMs * 2), payment_hash: fundingHash, id: '0x5',
+  }]).tlcs[0])
+  end.offeredTlcBalance = '99'
+  p.checks[checkKeyOf(end)!] = structuredClone(p.checks[checkKeyOf(p.out)!])
+  return p
+}
+
+test('a confirmed upstream refund with downstream removals is one note and keeps the off-chain outcomes unknown', () => {
+  const p = refundedWithRemovals()
+  assert.deepEqual(autoOnchainChannels(p.channels), p.channels)
+  const { data, inspection, route } = p.read()
+  const group = data.payments.find(g => g.hash === route.first.tlc.paymentHash)!
+  assert.equal(group.severity, 'info')
+  assert.deepEqual(group.routes.map(r => r.verdict), ['upstreamRefundRemoved', 'downstreamRemoved'])
+  assert.equal(route.inbound?.assessment.settledTxHash, 'inbound-receipt')
+  assert.equal(settlementOutcome(route.inbound!), 'returnedToUpstream')
+  assert.deepEqual(group.routes[1].refundOrigin, {
+    node: 'observer', channelId: p.channels[0].channelId, txHash: 'inbound-receipt',
+  })
+  for (const row of [route.outbound!, group.routes[1].inbound!, group.routes[1].outbound!]) {
+    assert.equal(settlementOutcome(row), 'unknown')
+    assert.equal(row.assessment.settledTxHash, null)
+  }
+  assert.equal(inspection.counts.upstreamRefundRemovedPayments, 1)
+  assert.equal(inspection.counts.endsRefundedPayments, 0)
+  assert.equal(inspection.counts.offchainCompletedPayments, 0)
+  assert.equal(inspection.counts.openTlcs, 1)
+  assert.equal(inspection.counts.findings, 0)
+  assert.equal(inspection.verdict, 'clear')
+  assert.equal(data.counts.attention, 0)
+  p.end.tlcs[1].expiryMs = now - 1
+  const risk = p.read().inspection
+  assert.equal(risk.counts.upstreamRefundRemovedPayments, 1)
+  assert.equal(risk.verdict, 'danger')
+  assert.equal(risk.paymentLevels.get(fundingHash), 'danger')
+})
+
+test('a refund never suppresses a warning with missing, conflicting or still locked downstream evidence', () => {
+  type Path = ReturnType<typeof refundedWithRemovals>
+  const changes: ((p: Path) => void)[] = [
+    p => { p.checks[checkKeyOf(p.channels[0])!].report!.commitmentTxStatus = 'pending' },
+    p => { p.checks[checkKeyOf(p.channels[0])!].checkedAt-- },
+    p => { p.checks[checkKeyOf(p.end)!].report!.truncated = true },
+    p => { p.checks[checkKeyOf(p.end)!].status = 'error' },
+    p => { p.checks[checkKeyOf(p.end)!].checkedAt-- },
+    p => { p.checks[checkKeyOf(p.end)!].report!.status = 'settling' },
+    p => { p.end.phase = 'stale' },
+    p => { p.out.tlcs[0].progress = 'removing' },
+    p => { p.incoming.tlcs[0].progress = 'active' },
+    p => { p.end.tlcs[0].progress = 'removing' },
+    p => { p.end.tlcs[0].amount = '9999999' },
+    p => { p.end.tlcs[0].expiryMs = p.incoming.tlcs[0].expiryMs },
+    p => { p.end.tlcs[1].paymentHash = p.end.tlcs[0].paymentHash },
+    p => { p.end.offeredTlcBalance = '100' },
+    p => { p.end.offeredTlcBalance = null },
+    p => { p.incoming.receivedTlcBalance = '1' },
+    p => { p.out.offeredTlcBalance = null },
+    p => { p.incoming.peer = '02cc' },
+    p => { p.incoming.tlcs[0].amount = '10' },
+    p => { p.incoming.tlcs[0].expiryMs!++ },
+    p => { p.incoming.tlcs = [] },
+    p => { p.channels.push(structuredClone(p.end)) },
+    p => { p.end.tlcs[0].forwardingTlcId = '123' },
+    p => { p.out.peerName = 'next'; p.channels.splice(2) },
+    p => { p.channels.splice(2) },
+  ]
+  for (const change of changes) {
+    const p = refundedWithRemovals()
+    change(p)
+    const { route, inspection } = p.read()
+    assert.equal(route.verdict, 'upstreamRefund', change.toString())
+    assert.equal(inspection.counts.upstreamRefundRemovedPayments, 0, change.toString())
+    assert.ok(inspection.nodes.some(n => n.findings.some(f => f.reason === 'upstreamRefund')), change.toString())
+  }
+})
+
 function clearedMiddle() {
   const p = twoRelays()
   const first = p.channels[0]
