@@ -389,6 +389,11 @@
   color: var(--warn);
 }
 
+.flowLeg[data-monitoring=true] :is(.flowConnection, [data-phase=settling]),
+.inspectionFoot [data-level=info] {
+  color: var(--level);
+}
+
 .flowMissing {
   color: var(--muted);
   line-height: 24px;

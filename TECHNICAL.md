@@ -162,6 +162,11 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
 
 两端强关交易均已确认，且中间通道出站与对端入站锁定余额相同、双方均能用其他支付的活动 TLC 完全解释该余额时，上一跳标为 `endsRefunded`，下一跳保留 `outboundRefund`。中间 TLC 没有本地退款凭据，历史收付结果仍为 `unknown`。余额缺失或无法核实时保留 `nextHopRefund` 待核实。网页、CLI 与 CI 均按 Payment Hash 分别统计正常标记，同一哈希下的其他转发仍独立判定。
 
+普通提示使用本轮有效的链上检查和可配置的到期预警窗口（安全窗口加 `WARNING_LEAD_MS`）。仅当剩余时间严格大于该窗口且同节点同链同一支付未见下游原像领取时，适用以下规则。提示保留在 `check --evidence` 数据中，独立于 `findings`，不影响其他告警或巡检完整性。
+
+- `inboundPeerOffline` 对应对端断连、已启用、`ChannelReady` 且 `fundingLive` 的活动入站 TLC，按 TLC 计入 `counts.distantInboundDisconnects`。
+- `possibleTlcWait` 仅用于原本会判定为 `settlementNotStarted` 的强关通道。Fiber 与链上均为 `settling`，原始 commitment 已确认且 cell 仍存活，没有第一步结算或剩余余额记录。至少有一笔未移除 TLC，所有未移除项均须活跃、数据有效且尚未进入预警窗口。按通道计入 `counts.possibleTlcWaits`，不推断链上 HTLC 数量及到期时间。
+
 强关结算时，双方余额仍在且存在未到期 HTLC 时显示 `awaitingHtlcs`，已到期出站风险和通道状态冲突独立检查。
 
 消息使用网页的中文判定文本。发送前过滤节点名、校验哈希和通道 ID，只引用允许的 RPC 错误类别。[Discord Webhook](https://docs.discord.com/developers/resources/webhook#execute-webhook) 使用 `wait=true` 等待确认，正常摘要禁用所有提醒，异常时通过 [allowed_mentions](https://docs.discord.com/developers/resources/message#allowed-mentions-object) 只允许目标用户。遇到 HTTP 429 且服务端要求等待不超过 30 秒时重试一次。
