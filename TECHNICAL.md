@@ -164,6 +164,8 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
 
 整条可见路径通过后，首跳标为 `upstreamRefundRemoved`，后续跳标为 `downstreamRemoved`，级别均为 `info`。后续跳的 `refundOrigin` 指向首跳的上游退款交易。保留每笔链下 TLC 的实际收付结果为 `unknown`。网页和 Discord 通过 `counts.upstreamRefundRemovedPayments` 按 Payment Hash 计一次提示，不加入 `findings`。此判定使用当前快照和链上凭据，不依赖历史通道余额变化。
 
+若末端出站记录被清理，`buildPaymentGroups` 会先判定单侧的 `tlcLookupEmpty`，再关联跨节点退款。末端中转节点须仍有唯一匹配、已确认移除的入站 TLC。所引用的出站通道须独立、就绪且 funding 存活，不能有其他节点视图或受监控对端。出站锁定余额必须存在，并与其他支付的活动 TLC 之和一致。通过时首跳保留 `upstreamRefundRemoved`，末端保留 `tlcLookupEmpty` 和 `outbound: null`，并通过 `refundOrigin` 引用首跳退款。此类末端不重复计入 `counts.emptyTlcPayments`。未查询到通道、RPC 失败、余额不符和付款凭据仍按原规则处理。
+
 两端强关交易均已确认，且中间通道出站与对端入站锁定余额相同、双方均能用其他支付的活动 TLC 完全解释该余额时，上一跳标为 `endsRefunded`，下一跳保留 `outboundRefund`。中间 TLC 没有本地退款凭据，历史收付结果仍为 `unknown`。余额缺失或无法核实时保留 `nextHopRefund` 待核实。网页、CLI 与 CI 均按 Payment Hash 分别统计正常标记，同一哈希下的其他转发仍独立判定。
 
 普通提示使用本轮有效的链上检查和可配置的到期预警窗口（安全窗口加 `WARNING_LEAD_MS`）。仅当剩余时间严格大于该窗口且同节点同链同一支付未见下游原像领取时，适用以下规则。提示保留在 `check --evidence` 数据中，独立于 `findings`，不影响其他告警或巡检完整性。

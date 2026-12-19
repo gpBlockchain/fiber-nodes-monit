@@ -972,6 +972,69 @@ test('a confirmed upstream refund with downstream removals is one note and keeps
   assert.equal(risk.paymentLevels.get(fundingHash), 'danger')
 })
 
+test('pruning the last removed TLC keeps the upstream refund informational and preserves the empty lookup', () => {
+  for (const otherLocks of [true, false]) {
+    const p = refundedWithRemovals()
+    assert.equal(p.read().route.verdict, 'upstreamRefundRemoved')
+    p.end.tlcs.shift()
+    if (!otherLocks) {
+      p.end.tlcs = []
+      p.end.offeredTlcBalance = '0x0'
+    }
+    p.channels.reverse()
+    assert.deepEqual(autoOnchainChannels(p.channels), p.channels)
+    const { route, data, inspection } = p.read()
+    const group = data.payments.find(g => g.hash === route.first.tlc.paymentHash)!
+    assert.equal(group.severity, 'info')
+    assert.deepEqual(group.routes.map(r => r.verdict), ['upstreamRefundRemoved', 'tlcLookupEmpty'])
+    const last = group.routes[1]
+    assert.equal(last.outbound, null)
+    assert.equal(last.downstreamChannel?.channel, p.end)
+    assert.equal(last.refundOrigin?.txHash, route.inbound?.assessment.settledTxHash)
+    assert.equal(last.inbound?.assessment.forwarding?.outcome, 'tlcLookupEmpty')
+    assert.equal(settlementOutcome(last.inbound!), 'unknown')
+    assert.equal(inspection.verdict, 'clear')
+    assert.equal(inspection.counts.upstreamRefundRemovedPayments, 1)
+    assert.equal(inspection.counts.emptyTlcPayments, 0)
+    assert.equal(inspection.counts.findings, 0)
+    assert.equal(inspection.counts.openTlcs, otherLocks ? 1 : 0)
+  }
+})
+
+test('an empty terminal lookup cannot clear an unverified refund, ambiguous hop, missing trace or unexplained lock', () => {
+  type Path = ReturnType<typeof refundedWithRemovals>
+  const changes: ((p: Path) => void)[] = [
+    p => { p.checks[checkKeyOf(p.channels[0])!].report!.commitmentTxStatus = 'pending' },
+    p => { p.incoming.tlcs[0].progress = 'removing' },
+    p => { p.incoming.tlcs[0].forwardingTlcId = null },
+    p => { p.incoming.tlcs[0].amount = '125' },
+    p => { p.incoming.peer = '02cc' },
+    p => { p.incoming.receivedTlcBalance = '1' },
+    p => { p.channels.pop() },
+    p => { p.channels.push(structuredClone(p.end)) },
+    p => { p.end.peerName = 'another monitored relay' },
+    p => { p.end.outpoint = p.channels[0].outpoint },
+    p => { p.end.offeredTlcBalance = null },
+    p => { p.end.offeredTlcBalance = '100' },
+    p => { p.end.tlcs[0].id = p.incoming.tlcs[0].forwardingTlcId! },
+    p => { p.end.tlcs[0].paymentHash = p.incoming.tlcs[0].paymentHash },
+    p => { p.end.tlcs[0].progress = 'removing' },
+    p => { p.checks[checkKeyOf(p.end)!].checkedAt-- },
+    p => { p.checks[checkKeyOf(p.end)!].status = 'error' },
+    p => { p.checks[checkKeyOf(p.end)!].report!.truncated = true },
+    p => { p.end.phase = 'settled'; p.checks[checkKeyOf(p.end)!].report = forwardingPair().report },
+  ]
+  for (const change of changes) {
+    const p = refundedWithRemovals()
+    p.end.tlcs.shift()
+    change(p)
+    const { route, inspection } = p.read()
+    assert.equal(route.verdict, 'upstreamRefund', change.toString())
+    assert.equal(inspection.counts.upstreamRefundRemovedPayments, 0, change.toString())
+    assert.ok(inspection.nodes.some(n => n.findings.some(f => f.reason === 'upstreamRefund')), change.toString())
+  }
+})
+
 test('a refund never suppresses a warning with missing, conflicting or still locked downstream evidence', () => {
   type Path = ReturnType<typeof refundedWithRemovals>
   const changes: ((p: Path) => void)[] = [

@@ -1074,18 +1074,18 @@ function confirmedTimeout(row: TlcRow) {
     report?.commitmentTxStatus === 'committed' && (report.status === 'settling' || report.status === 'settled')
 }
 
-function otherTransfersCoverBalance({ channel, tlc }: TlcRow) {
-  const locked = tlc.direction === 'outbound' ? channel.offeredTlcBalance : channel.receivedTlcBalance
+function otherTransfersCoverBalance(channel: MonitoredChannel, direction: TlcDirection, paymentHash: string) {
+  const locked = direction === 'outbound' ? channel.offeredTlcBalance : channel.receivedTlcBalance
   if (locked == null || !/^(0x[\da-f]+|\d+)$/i.test(locked)) return false
   const ids = new Set<string>()
   let sum = 0n
   for (const other of channel.tlcs) {
     if (other.progress === 'removed') continue
     if (other.direction === 'unknown') return false
-    if (other.direction !== tlc.direction) continue
+    if (other.direction !== direction) continue
     const id = canonicalTlcId(other.id)
     if (other.progress !== 'active' || !validTlcData(other) || id == null || ids.has(id) ||
-        other.paymentHash.toLowerCase() === tlc.paymentHash.toLowerCase()) return false
+        other.paymentHash.toLowerCase() === paymentHash.toLowerCase()) return false
     ids.add(id)
     sum += BigInt(other.amount)
   }
@@ -1108,6 +1108,17 @@ function mirrorRoute(group: PaymentGroup, outbound: TlcRow, nodes: Map<string, s
   return mirrors[0]
 }
 
+function hasMonitoredPeer(channel: MonitoredChannel, scan: TlcMonitorScan) {
+  const peer = peerPubkey(channel)
+  return !!channel.peerName || (!!peer && scan.nodes.some(n =>
+    n.chainHash?.toLowerCase() === channel.chainHash?.toLowerCase() && n.pubkey?.toLowerCase().replace(/^0x/, '') === peer))
+}
+
+function otherChannelViews(channel: MonitoredChannel, funding: string, scan: TlcMonitorScan) {
+  return scan.channels.filter(c => c !== channel && (checkKeyOf(c) === funding ||
+    (c.chainHash === channel.chainHash && c.channelId.toLowerCase() === channel.channelId.toLowerCase())))
+}
+
 function removedDownstreamPath(
   root: PaymentRoute, group: PaymentGroup, nodes: Map<string, string>, scan: TlcMonitorScan,
   byChannel: ReturnType<typeof indexChannels>,
@@ -1117,7 +1128,8 @@ function removedDownstreamPath(
       group.rows.some(row => row.channel.chainHash === start.channel.chainHash && settlementOutcome(row) === 'paid')) return null
   const path: { route: PaymentRoute; inbound: TlcRow }[] = []
   const seen = new Set([checkKeyOf(start.channel)])
-  const released = (row: TlcRow) => removedOnLiveChannel(row, scan.scannedAt) && otherTransfersCoverBalance(row)
+  const released = (row: TlcRow) => removedOnLiveChannel(row, scan.scannedAt) &&
+    otherTransfersCoverBalance(row.channel, row.tlc.direction, group.hash)
   let route = root
   while (route.inbound && route.outbound) {
     const { inbound, outbound } = route
@@ -1128,17 +1140,21 @@ function removedDownstreamPath(
           byChannel.get(channelKey(row.channel, row.channel.channelId)) === row.channel) || !released(outbound)) return null
     seen.add(funding)
     path.push({ route, inbound })
-    const peers = scan.channels.filter(c => c !== channel && (checkKeyOf(c) === funding ||
-      (c.chainHash === channel.chainHash && c.channelId.toLowerCase() === channel.channelId.toLowerCase())))
-    if (!peers.length) {
-      const peer = peerPubkey(channel)
-      const monitored = channel.peerName || (peer && scan.nodes.some(n =>
-        n.chainHash?.toLowerCase() === channel.chainHash?.toLowerCase() && n.pubkey?.toLowerCase().replace(/^0x/, '') === peer))
-      return monitored ? null : path
-    }
+    const peers = otherChannelViews(channel, funding, scan)
+    if (!peers.length) return hasMonitoredPeer(channel, scan) ? null : path
     const next = mirrorRoute(group, outbound, nodes)
-    if (peers.length !== 1 || next?.verdict !== 'unverified' || !next.inbound || !released(next.inbound) ||
+    if (peers.length !== 1 || !next?.inbound || !released(next.inbound) ||
         toBigInt(channel.offeredTlcBalance) !== toBigInt(next.inbound.channel.receivedTlcBalance)) return null
+    if (next.verdict === 'tlcLookupEmpty') {
+      const end = next.downstreamChannel?.channel
+      const key = end && checkKeyOf(end)
+      if (!end || !key || seen.has(key) || end.phase !== 'offchain' || !validTlcData(next.inbound.tlc) ||
+          hasMonitoredPeer(end, scan) || otherChannelViews(end, key, scan).length ||
+          !otherTransfersCoverBalance(end, 'outbound', group.hash)) return null
+      path.push({ route: next, inbound: next.inbound })
+      return path
+    }
+    if (next.verdict !== 'unverified') return null
     route = next
   }
   return null
@@ -1156,10 +1172,11 @@ function correlateRefunds(
     if (removed && inbound.assessment.settledTxHash) {
       const origin = { node: inbound.channel.nodeName, channelId: inbound.channel.channelId, txHash: inbound.assessment.settledTxHash }
       for (const { route: hop, inbound: leg } of removed) {
+        if (hop !== route) hop.refundOrigin = origin
+        if (hop.verdict === 'tlcLookupEmpty') continue
         hop.verdict = hop === route ? 'upstreamRefundRemoved' : 'downstreamRemoved'
         hop.severity = 'info'
         leg.assessment.forwarding = { outcome: hop.verdict }
-        if (hop !== route) hop.refundOrigin = origin
       }
       continue
     }
@@ -1174,7 +1191,8 @@ function correlateRefunds(
     }
     if (confirmedTimeout(inbound) && confirmedTimeout(end) &&
         consistentForward(inbound, outbound) && consistentForward(other, end) &&
-        otherTransfersCoverBalance(outbound) && otherTransfersCoverBalance(other) &&
+        otherTransfersCoverBalance(outbound.channel, 'outbound', group.hash) &&
+        otherTransfersCoverBalance(other.channel, 'inbound', group.hash) &&
         toBigInt(outbound.channel.offeredTlcBalance) === toBigInt(other.channel.receivedTlcBalance)) {
       route.verdict = 'endsRefunded'
       route.severity = maxSeverity(inbound.assessment.severity, outbound.assessment.severity)
@@ -1242,6 +1260,7 @@ function buildPaymentGroups(
     return { source: 'forwarding', channelId, channel, check: key ? checks[key] ?? null : null }
   }
   const byTlc = new Map(rows.map((r) => [r.tlc, r]))
+  const { cleared, empty } = forwardingCandidates(scan.channels, byChannel)
   const pairedOutbounds = new Set<MonitoredTlc>()
   for (const leg of pairs.values()) if (leg) pairedOutbounds.add(leg.tlc)
   const groups = new Map<string, PaymentGroup>()
@@ -1258,9 +1277,16 @@ function buildPaymentGroups(
     if (pairedOutbounds.has(row.tlc)) continue
     const leg = pairs.get(row.tlc)
     const route = makeRoute(row, leg ? byTlc.get(leg.tlc) ?? null : null, leg ? null : referencedChannel(row), scan.scannedAt)
+    if (route.verdict === 'unmatched' && empty.has(row.tlc) && nodes.has(row.channel.nodeId) &&
+        row.assessment.resolved && settlementOutcome(row) === 'unknown' &&
+        allowsEmptyLookup(route.upstreamChannel, 'inbound', hash, scan.scannedAt) &&
+        allowsEmptyLookup(route.downstreamChannel, 'outbound', hash, scan.scannedAt)) {
+      route.verdict = 'tlcLookupEmpty'
+      route.severity = row.assessment.severity
+      row.assessment.forwarding = { outcome: 'tlcLookupEmpty' }
+    }
     group.routes.push(route)
   }
-  const { cleared, empty } = forwardingCandidates(scan.channels, byChannel)
   for (const { start, end } of cleared) {
     if (!mutualPeers(start.middle, end.middle, nodes)) continue
     const group = groups.get(start.tlc.paymentHash.toLowerCase())
@@ -1279,14 +1305,6 @@ function buildPaymentGroups(
         route.verdict = 'offchainCompleted'
         route.severity = maxSeverity(inbound.assessment.severity, outbound.assessment.severity)
         inbound.assessment.forwarding = { outcome: 'offchainCompleted' }
-      }
-      if (route.verdict === 'unmatched' && empty.has(first.tlc) && nodes.has(first.channel.nodeId) &&
-          first.assessment.resolved && settlementOutcome(first) === 'unknown' &&
-          allowsEmptyLookup(route.upstreamChannel, 'inbound', group.hash, scan.scannedAt) &&
-          allowsEmptyLookup(route.downstreamChannel, 'outbound', group.hash, scan.scannedAt)) {
-        route.verdict = 'tlcLookupEmpty'
-        route.severity = first.assessment.severity
-        first.assessment.forwarding = { outcome: 'tlcLookupEmpty' }
       }
       group.severity = maxSeverity(group.severity, route.severity)
       if (route.verdict === 'mismatch' || route.verdict === 'paidUnverified') group.paidAtRisk = true
