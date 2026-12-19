@@ -184,7 +184,7 @@ export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, On
       nodes: nodes.length, failedNodes: data.counts.nodesFailed,
       incompleteNodes: nodes.filter(n => !n.complete).length,
       findings: nodes.reduce((sum, n) => sum + n.findings.length, 0),
-      emptyTlcPayments: data.payments.filter(g => g.routes.some(r => r.verdict === 'tlcLookupEmpty')).length,
+      emptyTlcPayments: data.payments.filter(g => g.routes.some(r => r.verdict === 'tlcLookupEmpty' && !r.refundOrigin)).length,
       endsRefundedPayments: data.payments.filter(g => g.routes.some(r => r.verdict === 'endsRefunded')).length,
       upstreamRefundRemovedPayments: data.payments.filter(g => g.routes.some(r => r.verdict === 'upstreamRefundRemoved')).length,
       offchainCompletedPayments: data.payments.filter(g => g.routes.some(r => r.verdict === 'offchainCompleted')).length,
