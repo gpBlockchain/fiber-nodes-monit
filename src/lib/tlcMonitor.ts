@@ -1074,7 +1074,7 @@ function confirmedTimeout(row: TlcRow) {
     report?.commitmentTxStatus === 'committed' && (report.status === 'settling' || report.status === 'settled')
 }
 
-function otherTransfersCoverBalance(channel: MonitoredChannel, direction: TlcDirection, paymentHash: string) {
+export function otherTransfersCoverBalance(channel: MonitoredChannel, direction: TlcDirection, paymentHash: string) {
   const locked = direction === 'outbound' ? channel.offeredTlcBalance : channel.receivedTlcBalance
   if (locked == null || !/^(0x[\da-f]+|\d+)$/i.test(locked)) return false
   const ids = new Set<string>()
