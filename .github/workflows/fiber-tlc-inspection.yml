@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: fiber-tlc-inspection
@@ -51,10 +52,13 @@ jobs:
       - name: 加密巡检报告和收付凭据
         id: archive
         if: ${{ !cancelled() && steps.check.outputs.exit_code != '' && steps.check.outputs.exit_code != '2' }}
-        timeout-minutes: 1
+        timeout-minutes: 3
         env:
           FIBER_HISTORY_KEY: ${{ secrets.FIBER_HISTORY_KEY }}
-        run: node cli/history.ts
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node cli/history.ts
+          node cli/discordHistory.ts
 
       - name: 保留 30 天加密巡检记录
         id: upload
@@ -70,7 +74,7 @@ jobs:
 
       - name: 发送 Discord 巡检结果
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 5
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           CHECK_OUTCOME: ${{ steps.check.outcome }}

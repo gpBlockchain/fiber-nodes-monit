@@ -2,7 +2,7 @@ import { formatChannelAmount } from '../src/lib/ckb'
 import { fetchNodeSummary, runWithConcurrency, scanTlcNodes } from '../src/lib/monitorScan'
 import { inspectTlcSafety } from '../src/lib/tlcInspection'
 import {
-  buildTlcMonitorData, isAttention, isForceClosePhase, matchesPaymentFilter, settlementOutcome,
+  buildTlcMonitorData, isAttention, isForceClosePhase, matchesPaymentFilter, otherTransfersCoverBalance, settlementOutcome,
   type ForceCloseRow, type PaymentGroup, type RouteChannel, type TlcRow,
 } from '../src/lib/tlcMonitor'
 import type { Options } from './options'
@@ -24,18 +24,27 @@ function leg(row: TlcRow | null) {
       status: check?.status ?? 'notChecked',
       error: check?.error ?? null, channelStatus: check?.report?.status ?? null,
       outcome: settlementOutcome(row), settlementTxHash: assessment.settledTxHash,
+      settledAtMs: check?.report?.steps.find(step => step.txHash === assessment.settledTxHash)?.timestamp ?? null,
       commitmentTxHash: check?.report?.commitmentTxHash ?? null,
       claimableAtMs: assessment.claimableAt, fundingOutpoint: channel.outpoint,
     },
   }
 }
 
-function routeChannel(side: RouteChannel | null) {
+function routeChannel(side: RouteChannel | null, opposite: TlcRow | null) {
   if (!side) return null
   const { channelId, channel, source, check } = side
   if (!channel) return { channelId, source, found: false }
+  const ref = source === 'forwarding' && opposite?.tlc
+  const id = ref && ref.forwardingTlcId
+  const lookupEmpty = !!(ref && id && /^(0x[\da-f]+|\d+)$/i.test(id) &&
+    channel.tlcs.every(t => /^(0x[\da-f]+|\d+)$/i.test(t.id) && BigInt(t.id) !== BigInt(id) &&
+      t.paymentHash.toLowerCase() !== ref.paymentHash.toLowerCase()))
   return {
     channelId, source, found: true, stateName: channel.stateName, stateFlags: channel.stateFlags,
+    lookupEmpty: ref ? lookupEmpty : undefined,
+    noMatchingLock: ref && lookupEmpty && check?.report?.status === 'fundingLive'
+      ? otherTransfersCoverBalance(channel, ref.direction === 'inbound' ? 'outbound' : 'inbound', ref.paymentHash) : undefined,
     phase: channel.phase, initiator: channel.initiator, enabled: channel.enabled,
     peer: channel.peer, peerName: channel.peerName ?? null, peerConnected: channel.peerConnected,
     asset: channel.isUdt ? 'UDT' : 'CKB',
@@ -59,7 +68,8 @@ function payment(group: PaymentGroup) {
       severity: route.severity, verdict: route.verdict, expiryDeltaMs: route.expiryDeltaMs,
       nextHopRefund: route.nextHopRefund,
       refundOrigin: route.refundOrigin,
-      upstreamChannel: routeChannel(route.upstreamChannel), downstreamChannel: routeChannel(route.downstreamChannel),
+      upstreamChannel: routeChannel(route.upstreamChannel, route.outbound),
+      downstreamChannel: routeChannel(route.downstreamChannel, route.inbound),
       inbound: leg(route.inbound), outbound: leg(route.outbound),
       unknown: route.first.tlc.direction === 'unknown' ? leg(route.first) : undefined,
     })),

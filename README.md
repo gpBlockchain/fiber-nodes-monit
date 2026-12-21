@@ -168,7 +168,11 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 
 运行 `./fiber-monitor check --evidence` 可查看各跳的 `verdict` 和凭据。`counts.upstreamRefundRemovedPayments` 统计这类提示，另有 `counts.endsRefundedPayments`、`counts.offchainCompletedPayments` 和 `counts.emptyTlcPayments`。网页和 Discord 每类按 Payment Hash 去重，同一笔支付的其他风险仍单独上报。
 
-读取不完整、配置错误、执行或归档失败会单独报告巡检异常，提醒用户 `802020984097734656` 并使工作流失败。投递失败也会使工作流失败。消息优先展示紧急支付的完整 Payment Hash 和通道信息，待核实项按节点和原因合并。
+读取不完整、配置错误、执行或归档失败会单独报告巡检异常，提醒用户 `802020984097734656` 并使工作流失败。投递失败也会使工作流失败。
+
+Discord 优先展示紧急支付，按完整 Payment Hash 展开告警和待核实项。每笔分别列出链路、通道状态、金额、TLC 编号、各端链下状态、到期时间、链上结果和可用的交易链接。时间采用北京时间。通道异常单列，未见关联 TLC 时会明确说明。长消息自动分条，只有首条可提醒指定用户。
+
+转发引用的 TLC 已查空时，工作流用 GitHub Actions 的只读权限查找此前的加密归档。能核实的历史状态、金额和到期时间标为“历史”。匹配不到时保留未知，不根据首尾退款推断中间是否付款。补查只用于通知，网页和 CI 的风险等级仍由本次快照决定。
 
 ### 查询加密巡检历史
 

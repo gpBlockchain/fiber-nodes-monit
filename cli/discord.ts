@@ -1,40 +1,34 @@
 import { readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { run } from './report'
-import type { InspectionFinding, InspectionVerdict } from '../src/lib/tlcInspection'
+import type { CheckReport } from './discordHistory.ts'
+import type { InspectionFinding } from '../src/lib/tlcInspection'
 import { inspectionNotes, summarizeInspection, type NoticeLevel } from '../src/lib/inspectionSummary.ts'
 
-type CheckReport = Extract<Awaited<ReturnType<typeof run>>['output'], { verdict: InspectionVerdict }>
-type Notification = { alert: boolean; content: string }
+type Notification = { alert: boolean; content: string; followups?: string[] }
 
 const alertUser = '802020984097734656'
 const maxLength = 2000
 const severity = { danger: 0, warning: 1, incomplete: 2, review: 3 }
 
-function nodeLabel(name: string, index: number) {
-  return /^[\p{L}\p{N} _.-]{1,48}$/u.test(name) && !/\d+\.\d+\.\d+\.\d+/.test(name)
-    ? name : `节点 #${index + 1}`
-}
+type Section = { title: string; rows: string[] }
 
-function channelId(value?: string) {
-  return value && /^0x[\da-f]{64}$/i.test(value) ? value.slice(0, 10) + '…' + value.slice(-8) : null
-}
-
-function reference(finding: InspectionFinding) {
-  const refs: string[] = []
-  if (finding.paymentHash && /^0x[\da-f]{64}$/i.test(finding.paymentHash)) {
-    refs.push('Payment Hash `' + finding.paymentHash + '`')
+function paginate(first: Notification, sections: Section[]) {
+  const pages = [first.content]
+  for (const { title, rows } of sections) {
+    let block = title
+    for (const row of rows) {
+      if (block.length + row.length + 1 > maxLength) {
+        pages.push(block)
+        block = title
+      }
+      block += '\n' + row
+    }
+    if (pages.at(-1)!.length + block.length + 2 > maxLength) pages.push(block)
+    else pages[pages.length - 1] += '\n\n' + block
   }
-  const upstream = channelId(finding.upstreamChannelId)
-  const downstream = channelId(finding.downstreamChannelId)
-  const channel = channelId(finding.channelId)
-  if (upstream || downstream) refs.push(`上游 ${upstream ?? '未知'} → 下游 ${downstream ?? '未知'}`)
-  else if (channel) refs.push(`通道 ${channel}`)
-  if (finding.expiryMs && Number.isSafeInteger(finding.expiryMs) && finding.expiryMs > 0) {
-    refs.push(`到期 <t:${Math.floor(finding.expiryMs / 1000)}:f>`)
-  }
-  return refs.length ? '\n' + refs.join(' · ') : ''
+  if (pages.some(page => page.length > maxLength)) throw new Error('Oversized notification')
+  return { ...first, content: pages[0], followups: pages.slice(1) }
 }
 
 function rpcFailure(report: CheckReport, node: string, finding: InspectionFinding) {
@@ -83,6 +77,7 @@ export async function buildNotification(raw: string, env: NodeJS.ProcessEnv): Pr
       throw new Error('Invalid inspection report')
     }
     const { translations: { zh: t } } = await import('../src/lib/i18n.ts')
+    const { nodeLabel, channelId, validHash, beijing, paymentDetails, closeDetails } = await import('./discordPayments.ts')
     const labels = { ...t.tlcReasonLabels, ...t.fcResultLabels, ...t.flow.verdict, ...t.inspection.reasons }
     const findings = nodes.flatMap((node, index) => (node.findings ?? []).map(finding => ({ node, index, finding })))
     const items = findings.map(({ finding }) => finding)
@@ -113,39 +108,56 @@ export async function buildNotification(raw: string, env: NodeJS.ProcessEnv): Pr
     else if (level === 'error' && !archiveFailed && status === 'complete') summary.unshift('巡检结果与执行状态不一致，请核查运行记录。')
     findings.sort((a, b) => severity[a.finding.level] - severity[b.finding.level] ||
       Number(b.finding.reason === 'mismatch') - Number(a.finding.reason === 'mismatch'))
-    const compact = new Map<string, { count: number; hashes: Set<string> }>()
-    const details: { line: string; count: number }[] = []
+    if (reviews) summary.push(t.inspection.reviews(reviews, reviewPayments))
+    const when = beijing(report.assessedAtMs)
+    if (when) summary.push('北京时间 ' + when + ' · 金额单位 CKB，其他资产另标')
+    const sections: Section[] = []
+    const payments = new Map<string, Section>()
+    const addPayment = (hash: string, reason: string) => {
+      const key = hash.toLowerCase()
+      let section = payments.get(key)
+      if (!section) {
+        section = { title: '**Payment Hash** `' + hash + '`', rows: [] }
+        sections.push(section)
+        payments.set(key, section)
+      }
+      if (!section.rows.includes(reason)) section.rows.push(reason)
+    }
     for (const { node, index, finding } of findings) {
       const label = t.inspection.verdict[finding.level]
       const reason = labels[finding.reason]
       if (typeof label !== 'string' || typeof reason !== 'string') throw new Error('Unknown inspection finding')
-      if (finding.level === 'review') {
-        const title = `${nodeLabel(node.node, index)} · ${reason}`
-        const group = compact.get(title) ?? { count: 0, hashes: new Set<string>() }
-        const hash = channelId(finding.paymentHash) ?? channelId(finding.channelId)
-        if (hash) group.hashes.add(hash)
-        group.count++
-        compact.set(title, group)
+      const heading = '• **' + label + '** ' + nodeLabel(node.node, index) + ' · ' + reason +
+        rpcFailure(report, node.node, finding)
+      const channel = channelId(finding.channelId)
+      const upstream = channelId(finding.upstreamChannelId)
+      const downstream = channelId(finding.downstreamChannelId)
+      const ref = upstream || downstream ? '上游 ' + (upstream ?? '未知') + ' → 下游 ' + (downstream ?? '未知')
+        : channel ? '通道 ' + channel : ''
+      if (validHash(finding.paymentHash)) {
+        const expiry = finding.expiryMs && beijing(finding.expiryMs)
+          ? '到期 <t:' + Math.floor(finding.expiryMs / 1000) + ':f>' : ''
+        addPayment(finding.paymentHash, [heading, ref, expiry].filter(Boolean).join(' · '))
         continue
       }
-      const line = `• **${label}** ${nodeLabel(node.node, index)} · ${reason}` +
-        rpcFailure(report, node.node, finding) + reference(finding)
-      details.push({ line, count: 1 })
+      const rows = closeDetails(report, node.node, finding.channelId)
+      sections.push({ title: [heading, ref].filter(Boolean).join(' · '), rows })
+      if (!channel) continue
+      const close = report.forceCloses?.find(c => c.node === node.node && c.channelId === finding.channelId)
+      const related = new Set(close?.paymentHashes ?? [])
+      for (const payment of report.payments ?? []) {
+        if (payment.paymentHash && payment.routes.some(r => r.node === node.node &&
+            [r.inbound, r.outbound, r.unknown].some(leg => leg?.channelId === finding.channelId))) related.add(payment.paymentHash)
+      }
+      for (const hash of related) {
+        if (validHash(hash)) addPayment(hash, '关联通道 ' + channel + ' · ' + nodeLabel(node.node, index) + ' · ' + reason)
+      }
     }
-    if (reviews) summary.push(t.inspection.reviews(reviews, reviewPayments))
-    for (const [title, group] of compact) {
-      const hashes = [...group.hashes]
-      const refs = hashes.slice(0, 8).join('、') + (hashes.length > 8 ? ` 等 ${hashes.length} 个` : '')
-      details.push({ line: `• ${title} × ${group.count}` + (refs ? '\n' + refs : ''), count: group.count })
+    for (const payment of report.payments ?? []) {
+      const section = payment.paymentHash && payments.get(payment.paymentHash.toLowerCase())
+      if (section) section.rows.push(...paymentDetails(payment))
     }
-    let remaining = findings.length
-    for (const { line, count } of details) {
-      if (notice(level, [...summary, line].join('\n'), link).content.length > maxLength - 80) break
-      summary.push(line)
-      remaining -= count
-    }
-    if (remaining) summary.push(`另有 ${remaining} 项未显示，请查看本次巡检记录。`)
-    return notice(level, summary.join('\n'), link)
+    return paginate(notice(level, summary.join('\n'), link), sections)
   } catch {
     return notice('error', '巡检失败或报告无效，无法确认节点状态。请检查运行记录。', link)
   }
@@ -158,9 +170,16 @@ export async function sendDiscord(webhook: string, notification: Notification, p
     throw new Error('Invalid Discord webhook')
   }
   url.searchParams.set('wait', 'true')
+  const messages = [notification.content, ...(notification.followups ?? [])]
+  for (const [i, content] of messages.entries()) {
+    await sendPage(url, content, i === 0 && notification.alert, post)
+  }
+}
+
+async function sendPage(url: URL, content: string, alert: boolean, post: typeof fetch) {
   const body = JSON.stringify({
-    content: notification.content,
-    allowed_mentions: notification.alert ? { parse: [], users: [alertUser] } : { parse: [] },
+    content,
+    allowed_mentions: alert ? { parse: [], users: [alertUser] } : { parse: [] },
   })
   for (let attempt = 0; attempt < 2; attempt++) {
     const response = await post(url, {
@@ -188,7 +207,7 @@ async function main() {
   const notification = await buildNotification(raw, process.env)
   await sendDiscord(webhook, notification)
   if (notification.alert && process.env.CHECK_OUTCOME === 'success') process.exitCode = 1
-  console.log(notification.alert ? '已发送 Discord 异常提醒。' : '已发送 Discord 巡检摘要。')
+  console.log((notification.alert ? '已发送 Discord 异常提醒' : '已发送 Discord 巡检摘要') + '，共 ' + (1 + (notification.followups?.length ?? 0)) + ' 条。')
 }
 
 if (import.meta.main) {
