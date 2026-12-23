@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import test, { type TestContext } from 'node:test'
 import { parseOptions } from '../cli/options'
 import { buildNotification } from '../cli/discord'
+import { compareNodeStatus } from '../cli/discordHistory'
 
 const cli = fileURLToPath(new URL('../fiber-monitor', import.meta.url))
 const hash = (n: number) => '0x' + n.toString(16).padStart(2, '0').repeat(32)
@@ -315,6 +316,58 @@ test('a distant inbound disconnect is informational only with fresh live funding
   assert.ok(alert.alert && alert.content.includes('<@802020984097734656>'))
   incoming.pending_tlcs[0].expiry = hex(Date.now() - 1)
   assert.equal((await invoke(args)).result.verdict, 'warning')
+})
+
+test('confirmed cooperative close lag and an offline peer remain visible without repeated mentions', async t => {
+  const [first, second] = fixture().channels
+  const closing = { ...first, state: { state_name: 'ShuttingDown', state_flags: 'WAITING_COMMITMENT_CONFIRMATION' },
+    pending_tlcs: [], offered_tlc_balance: '0x0', received_tlc_balance: '0x0' }
+  const inbound = { ...second, shutdown_transaction_hash: null, state: 'ChannelReady', enabled: true, pubkey: 'peer',
+    pending_tlcs: [{ ...second.pending_tlcs[0], status: { Inbound: 'Committed' },
+      forwarding_channel_id: null, forwarding_tlc_id: null }] }
+  const snapshot = { channels: [closing, inbound], peers: [] as { pubkey: string }[], cooperative: true, liveFunding: hash(12) }
+  const { url } = await mockRpc(t, snapshot)
+  const args = ['check', '--evidence', '--fail-on', 'warning', '--node', url, '--ckb-rpc', url + '/ckb']
+  const firstRun = await invoke(args)
+  const secondRun = await invoke(args)
+  assert.equal(firstRun.code, 4)
+  assert.equal(secondRun.code, 4)
+  const { result } = secondRun
+  assert.equal(result.verdict, 'warning')
+  assert.equal(result.counts.openTlcs, 1)
+  const findings = result.nodes[0].findings
+  assert.deepEqual(findings.map(f => f.nodeStatus), ['closingLag', 'peerOffline'])
+  const env = { CHECK_EXIT_CODE: '4', CHECK_OUTCOME: 'success' }
+  const firstNotice = await buildNotification(JSON.stringify(firstRun.result), env)
+  assert.ok(firstNotice.alert)
+  assert.match(firstNotice.content, /节点状态异常/)
+  assert.doesNotMatch(firstNotice.content, /资金风险/)
+  compareNodeStatus(result, firstRun.result)
+  const ongoing = await buildNotification(JSON.stringify(result), env)
+  assert.equal(ongoing.alert, false)
+  assert.match(ongoing.content, /持续 2 项/)
+  assert.match(ongoing.content, /链上协商关闭/)
+  assert.ok(ongoing.content.includes(paymentHash))
+  assert.doesNotMatch(ongoing.content, /<@|巡检正常|资金风险/)
+
+  snapshot.peers.push({ pubkey: 'peer' })
+  const recovered = await invoke(args)
+  assert.equal(recovered.result.counts.findings, 1)
+  snapshot.peers.pop()
+  const again = await invoke(args)
+  compareNodeStatus(again.result, recovered.result)
+  const resumed = await buildNotification(JSON.stringify(again.result), env)
+  assert.equal(resumed.alert, true)
+  assert.match(resumed.content, /新增 1 项 · 持续 1 项/)
+  assert.ok(resumed.content.indexOf('新增节点异常') < resumed.content.indexOf('持续节点异常'))
+
+  closing.offered_tlc_balance = '0x1'
+  const conflict = await invoke(args)
+  compareNodeStatus(conflict.result, again.result)
+  assert.equal(conflict.result.nodes[0].findings[0].nodeStatus, undefined)
+  const alert = await buildNotification(JSON.stringify(conflict.result), env)
+  assert.equal(alert.alert, true)
+  assert.match(alert.content, /资金风险/)
 })
 
 test('check requires complete live funding and peer evidence before returning clear', async t => {

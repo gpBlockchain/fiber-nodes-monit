@@ -1,7 +1,13 @@
 import type { Translations } from './i18n'
 import type { InspectionFinding, TlcInspection } from './tlcInspection'
 
-export type NoticeLevel = 'loss' | 'risk' | 'review' | 'clear' | 'error'
+export type NoticeLevel = 'loss' | 'risk' | 'node' | 'review' | 'clear' | 'error'
+
+export function isNodeStatus(f: InspectionFinding) {
+  return f.level === 'warning' && (
+    (f.reason === 'chainConflict' && f.nodeStatus === 'closingLag' && f.forceClose === true) ||
+    (f.reason === 'peerDisconnected' && f.nodeStatus === 'peerOffline'))
+}
 
 export function inspectionNotes(counts: TlcInspection['counts'], labels: Translations['inspection']) {
   const note = (count: number, format: (n: number) => string) =>
@@ -27,11 +33,13 @@ export function summarizeInspection(
 ) {
   const loss = counts.possibleLoss > 0 || findings.some(f => f.reason === 'mismatch')
   const risk = counts.paidAtRisk > 0 || findings.some(f =>
-    f.level === 'danger' || f.level === 'warning' || f.reason === 'paidUnverified')
+    f.level === 'danger' || (f.level === 'warning' && !isNodeStatus(f)) || f.reason === 'paidUnverified')
+  const nodeIssues = findings.filter(isNodeStatus).length
   const reviews = findings.filter(f => f.level === 'review')
-  const level: NoticeLevel = loss ? 'loss' : risk ? 'risk' : !complete ? 'error' : reviews.length ? 'review' : 'clear'
+  const level: NoticeLevel = loss ? 'loss' : risk ? 'risk' : !complete ? 'error'
+    : nodeIssues ? 'node' : reviews.length ? 'review' : 'clear'
   return {
-    level, reviews: reviews.length,
+    level, nodeIssues, reviews: reviews.length,
     reviewPayments: new Set(reviews.map(f => f.paymentHash?.toLowerCase()).filter(Boolean)).size,
   }
 }

@@ -799,7 +799,7 @@ test('a disconnected inbound still warns when the same node paid downstream with
     const result = inspectTlcSafety(scan, checks, data)
     assert.equal(result.verdict, 'warning')
     assert.equal(result.counts.distantInboundDisconnects, 0)
-    assert.ok(result.nodes[0].findings.some(f => f.reason === 'peerDisconnected'))
+    assert.ok(result.nodes[0].findings.some(f => f.reason === 'peerDisconnected' && !f.nodeStatus))
     if (linked) assert.ok(result.nodes[0].findings.some(f => f.reason === 'paidUnverified'))
   }
   inbound.phase = 'settling'

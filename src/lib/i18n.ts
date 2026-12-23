@@ -275,7 +275,8 @@ const zh = {
   },
   inspection: {
     run: '一键巡检 TLC', running: '正在巡检…',
-    notice: { loss: '疑似亏损', risk: '资金风险', review: '待核实摘要', clear: '巡检正常', error: '巡检异常' },
+    notice: { loss: '疑似亏损', risk: '资金风险', node: '节点状态异常', review: '待核实摘要', clear: '巡检正常', error: '巡检异常' },
+    nodeIssues: (n: number) => `节点状态异常 ${n} 项`,
     reviews: (count: number, payments: number) => `待核实 ${count} 项，涉及 ${payments} 个 Payment Hash`,
     emptyTlc: (count: number) => `TLC 查询为空 ${count} 笔，默认按已处理展示`,
     endsRefunded: (count: number) => `两端已退款，中间 TLC 已移除 ${count} 笔`,
@@ -722,7 +723,8 @@ const en: typeof zh = {
   },
   inspection: {
     run: 'Run TLC check', running: 'Checking TLCs…',
-    notice: { loss: 'Possible loss', risk: 'Funds at risk', review: 'Review needed', clear: 'Check passed', error: 'Check incomplete' },
+    notice: { loss: 'Possible loss', risk: 'Funds at risk', node: 'Node issues', review: 'Review needed', clear: 'Check passed', error: 'Check incomplete' },
+    nodeIssues: (n: number) => `Node issues · ${n}`,
     reviews: (count: number, payments: number) =>
       `For review · ${count} ${count === 1 ? 'item' : 'items'} across ${payments} payment ${payments === 1 ? 'hash' : 'hashes'}`,
     emptyTlc: (count: number) => `No linked TLC returned for ${count} ${count === 1 ? 'payment' : 'payments'} · Assumed handled`,

@@ -1,6 +1,7 @@
 import type { CommitmentSettlementReport } from './ckb'
 import {
-  checkKeyOf, isAttention, isForceClosePhase, positiveAmount, settlementOutcome, validTlcData,
+  channelKey, checkKeyOf, freshTrace, isAttention, isCooperativeSpend, isForceClosePhase, positiveAmount, settlementOutcome,
+  validTlcData, zeroTlcBalances,
   type ForceCloseResult, type OnchainCheck, type PaymentRoute, type PaymentVerdict, type TlcMonitorData,
   type TlcMonitorScan, type TlcReason, type TlcRow,
 } from './tlcMonitor'
@@ -32,6 +33,7 @@ export type InspectionFinding = {
   upstreamChannelId?: string
   downstreamChannelId?: string
   forceClose?: boolean
+  nodeStatus?: 'closingLag' | 'peerOffline'
   nextHopRefund?: PaymentRoute['nextHopRefund']
 }
 
@@ -58,8 +60,12 @@ export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, On
   const paymentLevels = new Map<string, InspectionFinding['level']>()
   const peerFailures = new Set(scan.nodes.filter(n => n.peerError).map(n => n.nodeId))
   const locked = new Map<TlcRow['channel'], number>()
+  const paid = new Set<string>()
+  const referenced = new Set<string>()
   for (const row of data.tlcRows) {
     if (row.assessment.locked) locked.set(row.channel, (locked.get(row.channel) ?? 0) + 1)
+    if (settlementOutcome(row) === 'paid') paid.add(channelKey(row.channel, row.tlc.paymentHash))
+    if (row.tlc.forwardingChannelId) referenced.add(channelKey(row.channel, row.tlc.forwardingChannelId))
   }
   function flag(id: string, finding: InspectionFinding) {
     const node = results.get(id)!
@@ -102,9 +108,13 @@ export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, On
   for (const { channel, assessment, check } of data.forceCloseRows) {
     const { ownSeverity, result, notes } = assessment
     if (isAttention(ownSeverity) && !['checkFailed', 'fundingUnknown', 'untraceable'].includes(result)) {
+      const closingLag = result === 'cooperativeOnchain' && channel.phase === 'forceClosing' &&
+        !channel.tlcs.length && zeroTlcBalances(channel) && freshTrace(check, scan.scannedAt) &&
+        isCooperativeSpend(check?.report) && !referenced.has(channelKey(channel, channel.channelId))
       flag(channel.nodeId, {
         level: ownSeverity === 'danger' ? 'danger' : 'warning',
         reason: notes.includes('flagMismatch') && result !== 'commitmentMissing' ? 'chainConflict' : result,
+        nodeStatus: closingLag ? 'closingLag' : undefined,
         channelId: channel.channelId, forceClose: true,
       })
     }
@@ -134,7 +144,10 @@ export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, On
     node.openTlcs++
     if (!isForceClosePhase(c.phase)) {
       if (c.peerConnected === false && !a.reasons.includes('inboundPeerOffline')) {
-        flag(c.nodeId, { ...ref, level: 'warning', reason: 'peerDisconnected' })
+        const offlineOnly = c.phase === 'offchain' && tlc.progress === 'active' && validTlcData(tlc) &&
+          !isAttention(a.severity) && !paid.has(channelKey(c, tlc.paymentHash)) &&
+          freshTrace(row.check, scan.scannedAt) && row.check?.report?.status === 'fundingLive'
+        flag(c.nodeId, { ...ref, level: 'warning', reason: 'peerDisconnected', nodeStatus: offlineOnly ? 'peerOffline' : undefined })
       }
       if (c.enabled === false) flag(c.nodeId, { ...ref, level: 'review', reason: 'channelDisabled' })
       if (c.enabled == null || (c.peerConnected == null && !peerFailures.has(c.nodeId))) {
