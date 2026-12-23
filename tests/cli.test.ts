@@ -280,7 +280,7 @@ test('two acknowledged removals on live zero-balance channels complete off-chain
   assert.equal(locked.result.counts.offchainCompletedPayments, 0)
 })
 
-test('a distant inbound disconnect is informational only with fresh live funding outside the warning window', async t => {
+test('a distant inbound disconnect needs fresh funding and entering the window requires matching balances', async t => {
   const snapshot = forwardingSnapshot()
   const [incoming] = snapshot.channels
   snapshot.peers.shift()
@@ -315,6 +315,27 @@ test('a distant inbound disconnect is informational only with fresh live funding
   const alert = await buildNotification(JSON.stringify(near.result), { CHECK_EXIT_CODE: '4', CHECK_OUTCOME: 'failure' })
   assert.ok(alert.alert && alert.content.includes('<@802020984097734656>'))
   incoming.pending_tlcs[0].expiry = hex(Date.now() - 1)
+  assert.equal((await invoke(args)).result.verdict, 'warning')
+  incoming.received_tlc_balance = incoming.pending_tlcs[0].amount
+  for (const left of [210, 100, -1]) {
+    incoming.pending_tlcs[0].expiry = hex(Date.now() + left * 60_000)
+    const { code, result } = await invoke(args)
+    assert.equal(code, 0)
+    assert.equal(result.verdict, 'clear')
+    assert.equal(result.counts.openTlcs, 1)
+    assert.equal(result.counts.distantInboundDisconnects, 0)
+    assert.equal(result.counts.peerFundedInboundDisconnects, 1)
+    assert.deepEqual(result.nodes[0].findings, [])
+    const leg = result.payments[0].routes[0].inbound
+    assert.equal(leg.severity, 'info')
+    assert.deepEqual(leg.reasons, ['peerFundedInbound', left > 0 ? 'inboundExpiring' : 'inboundExpired'])
+    assert.equal(leg.onchain.outcome, 'unknown')
+    const note = await buildNotification(JSON.stringify(result), { CHECK_EXIT_CODE: '0', CHECK_OUTCOME: 'success' })
+    assert.equal(note.alert, false)
+    assert.match(note.content, /1 笔入站断连，临期或已过期，仅见对方资金锁定/)
+    assert.doesNotMatch(note.content, /<@|距到期仍远|节点状态异常/)
+  }
+  incoming.offered_tlc_balance = '0x1'
   assert.equal((await invoke(args)).result.verdict, 'warning')
 })
 
