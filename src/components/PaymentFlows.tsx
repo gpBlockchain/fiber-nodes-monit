@@ -6,7 +6,7 @@ import { useT, type Translations } from '../lib/i18n'
 import type { InspectionFinding, TlcInspection } from '../lib/tlcInspection'
 import { inspectionNotes, isNodeStatus, summarizeInspection } from '../lib/inspectionSummary'
 import {
-  checkKeyOf, formatDurationShort, isAttention, isForceClosePhase, isOnchainTlcPhase,
+  checkKeyOf, formatDurationShort, isAttention, isForceClosePhase, isInformationalDisconnect, isOnchainTlcPhase,
   matchesPaymentFilter, paymentFilters, settlementOutcome, type PaymentFilter,
   type MonitoredChannel, type OnchainCheck, type PaymentGroup, type PaymentRoute, type TlcRow,
 } from '../lib/tlcMonitor'
@@ -173,7 +173,7 @@ function LegView({ row, expanded, onTrace, route }: SideProps & { row: TlcRow; r
   const left = assessment.timeLeftMs
   const side = tlc.direction === 'inbound' ? t.flow.up : tlc.direction === 'outbound' ? t.flow.down : t.flow.unknown
   const attention = isAttention(assessment.severity)
-  const inboundOffline = assessment.reasons.includes('inboundPeerOffline')
+  const inboundOffline = isInformationalDisconnect(assessment)
   const possibleWait = assessment.reasons.includes('possibleTlcWait')
   const onchain = isOnchainTlcPhase(assessment.phase)
   const removalConfirmed = tlc.progress === 'removed' && (route.severity === 'ok' ||

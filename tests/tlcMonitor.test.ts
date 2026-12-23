@@ -777,6 +777,126 @@ test('before the first settlement, only a fresh live commitment with distant act
   }
 })
 
+function offlineInbound() {
+  const { inbound, outbound, channels, htlc } = forwardingPair()
+  for (const c of channels) {
+    c.tlcs[0].forwardingChannelId = null
+    c.tlcs[0].forwardingTlcId = null
+  }
+  inbound.enabled = true
+  inbound.peerConnected = false
+  inbound.offeredTlcBalance = '0x0'
+  inbound.receivedTlcBalance = inbound.tlcs[0].amount
+  outbound.phase = 'settling'
+  outbound.tlcs[0].progress = 'removing'
+  outbound.tlcs[0].code = 'RemoteRemoved'
+  const scan = { scannedAt: now, channels, nodes: [
+    { nodeId: inbound.nodeId, nodeName: inbound.nodeName, ok: true, chainHash: 'chain', channelCount: 2, error: null },
+  ] }
+  const report = reportAfterClaim('0xFF')
+  const up = check({ ...report, status: 'fundingLive', steps: [], remaining: null, liveCell: null })
+  const down = check(report)
+  function read() {
+    const checks = { [checkKeyOf(inbound)!]: up, [checkKeyOf(outbound)!]: down }
+    const data = buildTlcMonitorData(scan, checks, now, windowMs)
+    const result = inspectTlcSafety(scan, checks, data)
+    return { result, data }
+  }
+  return { inbound, outbound, channels, htlc, report, up, down, scan, read }
+}
+
+test('an offline peer-funded inbound stays open across expiry when the outgoing close excludes it and our funds were claimed', () => {
+  const { inbound, outbound, report, read } = offlineInbound()
+  const horizon = windowMs + WARNING_LEAD_MS
+  for (const left of [horizon + 1, horizon, 1, 0, -1, -windowMs]) {
+    inbound.tlcs[0].expiryMs = now + left
+    const { result, data } = read()
+    assert.equal(result.verdict, 'clear')
+    assert.equal(result.counts.openTlcs, 1)
+    assert.equal(result.counts.distantInboundDisconnects, Number(left > horizon))
+    assert.equal(result.counts.peerFundedInboundDisconnects, Number(left <= horizon))
+    assert.equal(result.paymentLevels.size, 0)
+    assert.equal(data.forceCloseRows[0].assessment.ourBalanceClaimed, true)
+    const row = data.tlcRows.find(r => r.channel === inbound)!
+    assert.equal(row.assessment.severity, 'info')
+    assert.equal(row.assessment.resolved, false)
+    assert.equal(settlementOutcome(row), 'unknown')
+    assert.equal(data.payments[0].routes.length, 2)
+  }
+  outbound.phase = 'settled'
+  report.status = 'settled'
+  report.liveCell = report.remaining = null
+  assert.equal(read().result.counts.peerFundedInboundDisconnects, 1)
+  assert.deepEqual(autoOnchainChannels([inbound, outbound]), [inbound, outbound])
+})
+
+test('an offline inbound keeps its warning when balances, forwarding or downstream settlement cannot be verified', () => {
+  const mutations: ((pair: ReturnType<typeof offlineInbound>) => void)[] = [
+    p => { p.inbound.offeredTlcBalance = null },
+    p => { p.inbound.receivedTlcBalance = '0x0' },
+    p => { p.inbound.enabled = false },
+    p => { p.inbound.tlcs[0].forwardingChannelId = 'missing' },
+    p => { p.outbound.tlcs[0].progress = 'active' },
+    p => { p.outbound.tlcs[0].direction = 'unknown' },
+    p => { p.up.checkedAt-- },
+    p => { p.down.checkedAt-- },
+    p => { p.report.commitmentTxStatus = 'unknown' },
+    p => { p.report.truncated = true },
+    p => { p.report.steps[0].parsed = false },
+    p => { p.report.steps[0].revocation = true },
+    p => { p.report.steps[0].unlocks = [] },
+    p => { p.report.remaining!.localAmount = '100' },
+    p => { p.report.steps[0].htlcs.push({ ...p.htlc, amount: '1' }) },
+    p => { p.report.remaining!.htlcs.push(p.htlc) },
+    p => { p.report.steps[0].unlocks.push({ kind: 'htlcPreimage', amount: p.htlc.amount, htlc: p.htlc }) },
+  ]
+  for (const mutate of mutations) {
+    const p = offlineInbound()
+    mutate(p)
+    const { result } = p.read()
+    assert.equal(result.counts.peerFundedInboundDisconnects, 0, mutate.toString())
+    assert.ok(result.nodes[0].findings.some(f => f.reason === 'peerDisconnected'), mutate.toString())
+  }
+})
+
+test('a pruned outbound TLC cannot hide a matching chain lock or preimage claim', () => {
+  for (const locked of [true, false]) {
+    const { outbound, report, htlc, read } = offlineInbound()
+    outbound.tlcs = []
+    report.steps[0].htlcs.push(htlc)
+    if (locked) report.remaining!.htlcs.push(htlc)
+    else report.steps[0].unlocks.push({ kind: 'htlcPreimage', htlc, amount: htlc.amount })
+    const { result } = read()
+    assert.equal(result.counts.peerFundedInboundDisconnects, 0)
+    assert.ok(result.nodes[0].findings.some(f => f.reason === 'peerDisconnected'))
+  }
+})
+
+test('an expired offline inbound with a verified downstream refund is informational until payout evidence appears', () => {
+  const { inbound, outbound, channels, report } = forwardingPair()
+  inbound.enabled = true
+  inbound.peerConnected = false
+  inbound.offeredTlcBalance = '0'
+  inbound.receivedTlcBalance = inbound.tlcs[0].amount
+  const scan = { scannedAt: now, channels, nodes: [
+    { nodeId: inbound.nodeId, nodeName: inbound.nodeName, ok: true, chainHash: 'chain', channelCount: 2, error: null },
+  ] }
+  const checks = {
+    [checkKeyOf(inbound)!]: check({ ...report, status: 'fundingLive', steps: [] }),
+    [checkKeyOf(outbound)!]: check(report),
+  }
+  const read = () => inspectTlcSafety(scan, checks, buildTlcMonitorData(scan, checks, now, windowMs))
+  const refunded = read()
+  assert.equal(refunded.verdict, 'clear')
+  assert.equal(refunded.counts.peerFundedInboundDisconnects, 1)
+  assert.equal(refunded.counts.openTlcs, 1)
+  report.steps[0].unlocks[0].kind = 'htlcPreimage'
+  const paid = read()
+  assert.equal(paid.verdict, 'danger')
+  assert.equal(paid.counts.paidAtRisk, 1)
+  assert.equal(paid.counts.peerFundedInboundDisconnects, 0)
+})
+
 test('a disconnected inbound still warns when the same node paid downstream with or without forwarding IDs', () => {
   const { inbound, outbound, channels, report } = forwardingPair()
   inbound.peerConnected = false

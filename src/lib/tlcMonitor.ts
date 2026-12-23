@@ -290,6 +290,7 @@ export type TlcReason =
   | 'inboundExpiredOnchain'
   | 'inboundExpiring'
   | 'inboundPeerOffline'
+  | 'peerFundedInbound'
   | 'possibleTlcWait'
   | 'outboundFunds'
   | 'unknownDirection'
@@ -312,6 +313,10 @@ export type TlcAssessment = {
   settledTxHash: string | null
   locked: boolean
   forwarding: ForwardingEvidence | null
+}
+
+export function isInformationalDisconnect(assessment: TlcAssessment) {
+  return assessment.reasons.includes('inboundPeerOffline') || assessment.reasons.includes('peerFundedInbound')
 }
 
 type ForwardingEvidence =
@@ -500,8 +505,17 @@ export function autoOnchainChannels(channels: MonitoredChannel[]): MonitoredChan
     candidates.add(channel)
     candidates.add(middle)
   }
+  const offline = new Set<string>()
+  for (const c of channels) {
+    if (c.phase !== 'offchain' || c.peerConnected !== false) continue
+    for (const t of c.tlcs) {
+      if (t.direction !== 'inbound' || t.progress !== 'active') continue
+      candidates.add(c)
+      offline.add(channelKey(c, t.paymentHash))
+    }
+  }
   return channels.filter((c) => candidates.has(c) || c.phase === 'forceClosing' || c.phase === 'settling' ||
-    (c.phase === 'offchain' && c.peerConnected === false && c.tlcs.some(t => t.direction === 'inbound' && t.progress === 'active')) ||
+    (c.phase === 'settled' && c.tlcs.some(t => t.direction === 'outbound' && offline.has(channelKey(c, t.paymentHash)))) ||
     c.tlcs.some(tlc => linked.has(tlc) && (c.phase === 'settled' || removedOnClosedChannel({ channel: c, tlc }) ||
       (c.phase === 'offchain' && tlc.progress === 'removed'))))
 }
@@ -760,6 +774,11 @@ export type ForceCloseAssessment = {
   lastHtlcExpiryMs: number | null
 }
 
+function hasBalanceClaim(report: CommitmentSettlementReport, kind: 'localBalance' | 'remoteBalance') {
+  return report.steps.some(step => step.parsed &&
+    step.unlocks.some(u => u.kind === kind && (toBigInt(u.amount) ?? 0n) > 0n))
+}
+
 export function assessForceClose(
   channel: MonitoredChannel,
   check: OnchainCheck | null,
@@ -801,10 +820,8 @@ export function assessForceClose(
       if (ourKind) {
         ourAmount = ourKind === 'localBalance' ? remaining.localAmount : remaining.remoteAmount
         theirAmount = ourKind === 'localBalance' ? remaining.remoteAmount : remaining.localAmount
-        const hasClaim = (kind: 'localBalance' | 'remoteBalance') => report.steps.some((step) =>
-          step.parsed && step.unlocks.some((u) => u.kind === kind && (toBigInt(u.amount) ?? 0n) > 0n))
-        ourBalanceClaimed = toBigInt(ourAmount) === 0n && hasClaim(ourKind)
-        theirBalanceClaimed = toBigInt(theirAmount) === 0n && hasClaim(ourKind === 'localBalance' ? 'remoteBalance' : 'localBalance')
+        ourBalanceClaimed = toBigInt(ourAmount) === 0n && hasBalanceClaim(report, ourKind)
+        theirBalanceClaimed = toBigInt(theirAmount) === 0n && hasBalanceClaim(report, ourKind === 'localBalance' ? 'remoteBalance' : 'localBalance')
       }
     }
     const graceOver = claimableAt != null && now > claimableAt + CLAIM_GRACE_MS
@@ -1075,6 +1092,10 @@ function confirmedTimeout(row: TlcRow) {
 }
 
 export function otherTransfersCoverBalance(channel: MonitoredChannel, direction: TlcDirection, paymentHash: string) {
+  return activeTlcsMatchBalance(channel, direction, paymentHash)
+}
+
+function activeTlcsMatchBalance(channel: MonitoredChannel, direction: TlcDirection, excludedHash?: string) {
   const locked = direction === 'outbound' ? channel.offeredTlcBalance : channel.receivedTlcBalance
   if (locked == null || !/^(0x[\da-f]+|\d+)$/i.test(locked)) return false
   const ids = new Set<string>()
@@ -1085,7 +1106,7 @@ export function otherTransfersCoverBalance(channel: MonitoredChannel, direction:
     if (other.direction !== direction) continue
     const id = canonicalTlcId(other.id)
     if (other.progress !== 'active' || !validTlcData(other) || id == null || ids.has(id) ||
-        other.paymentHash.toLowerCase() === paymentHash.toLowerCase()) return false
+        other.paymentHash.toLowerCase() === excludedHash?.toLowerCase()) return false
     ids.add(id)
     sum += BigInt(other.amount)
   }
@@ -1222,14 +1243,18 @@ function confirmClearedForward(upstream: PaymentRoute, downstream: PaymentRoute,
   downstream.severity = last.assessment.severity
 }
 
+function traceIncludesPayment(report: CommitmentSettlementReport, hash: string) {
+  const matches = (h: CommitmentHtlc) => hash.startsWith(h.paymentHash.toLowerCase())
+  return report.remaining?.htlcs.some(matches) || report.steps.some(step =>
+    step.htlcs.some(matches) || step.unlocks.some(u => u.htlc && matches(u.htlc)))
+}
+
 function allowsEmptyLookup(side: RouteChannel | null, direction: TlcDirection, hash: string, scannedAt: number) {
   const channel = side?.channel
   const check = side?.check
   const report = check?.report
   if (!channel || !report || !freshTrace(check, scannedAt)) return false
-  const matches = (h: CommitmentHtlc) => hash.startsWith(h.paymentHash.toLowerCase())
-  if (report.remaining?.htlcs.some(matches) || report.steps.some(step =>
-    step.htlcs.some(matches) || step.unlocks.some(u => u.htlc && matches(u.htlc)))) return false
+  if (traceIncludesPayment(report, hash)) return false
   if (channel.phase === 'offchain') {
     if (report.status !== 'fundingLive') return false
     const balance = direction === 'inbound' ? channel.receivedTlcBalance : channel.offeredTlcBalance
@@ -1365,6 +1390,30 @@ function compareForceCloseRows(a: ForceCloseRow, b: ForceCloseRow): number {
   return (b.check?.report?.lastActivityAt ?? 0) - (a.check?.report?.lastActivityAt ?? 0)
 }
 
+function outboundCleared(row: TlcRow, scannedAt: number) {
+  const { channel, tlc, check } = row
+  const report = check?.report
+  if (tlc.direction !== 'outbound' || !validTlcData(tlc) || !report || !freshTrace(check, scannedAt) ||
+      report.commitmentTxStatus !== 'committed' || !validHash(report.commitmentTxHash ?? '')) return false
+  if (confirmedTimeout(row)) return true
+  const kind = ourWitnessBalanceKind(channel.initiator)
+  if (!kind || tlc.progress === 'active' || !hasBalanceClaim(report, kind) ||
+      traceIncludesPayment(report, tlc.paymentHash.toLowerCase())) return false
+  if (report.status === 'settled') return !report.liveCell && !report.remaining
+  if (report.status !== 'settling' || !report.liveCell || !report.remaining) return false
+  return toBigInt(kind === 'localBalance' ? report.remaining.localAmount : report.remaining.remoteAmount) === 0n
+}
+
+function peerFundsOnly(row: TlcRow, related: TlcRow[], onchainExposure: Set<string>, scannedAt: number) {
+  const { channel, tlc, assessment } = row
+  if (assessment.forwarding && assessment.forwarding.outcome !== 'refunded') return false
+  if (onchainExposure.has(channelKey(channel, tlc.paymentHash)) ||
+      onchainExposure.has(channelKey(channel, tlc.paymentHash.slice(0, 42)))) return false
+  if (!activeTlcsMatchBalance(channel, 'inbound') ||
+      !otherTransfersCoverBalance(channel, 'outbound', tlc.paymentHash)) return false
+  return related.every(other => other === row || (consistentForward(row, other) && outboundCleared(other, scannedAt)))
+}
+
 export function buildTlcMonitorData(
   scan: TlcMonitorScan,
   checks: Record<string, OnchainCheck>,
@@ -1385,10 +1434,25 @@ export function buildTlcMonitorData(
   })
   const tlcRows = channels.flatMap(c => c.rows)
   const paymentKey = (row: TlcRow) => channelKey(row.channel, row.tlc.paymentHash)
-  const paid = new Set(tlcRows.filter(row => settlementOutcome(row) === 'paid').map(paymentKey))
+  const paid = new Set<string>()
+  const byPayment = new Map<string, TlcRow[]>()
+  for (const row of tlcRows) {
+    const key = paymentKey(row)
+    if (settlementOutcome(row) === 'paid') paid.add(key)
+    const group = byPayment.get(key)
+    if (group) group.push(row)
+    else byPayment.set(key, [row])
+  }
   const forceCloseRows: ForceCloseRow[] = []
+  const onchainExposure = new Set<string>()
   for (const { channel, check, rows } of channels) {
     if (!isForceClosePhase(channel.phase)) continue
+    for (const h of check?.report?.remaining?.htlcs ?? []) onchainExposure.add(channelKey(channel, h.paymentHash))
+    for (const step of check?.report?.steps ?? []) {
+      for (const u of step.unlocks) {
+        if (u.htlc && u.kind !== 'htlcTimeout') onchainExposure.add(channelKey(channel, u.htlc.paymentHash))
+      }
+    }
     const hasPayout = rows.some(row => !row.assessment.resolved && paid.has(paymentKey(row)))
     const assessment = assessForceClose(channel, check, rows.map(r => r.assessment), now,
       { windowMs, scannedAt: scan.scannedAt, hasPayout })
@@ -1399,14 +1463,18 @@ export function buildTlcMonitorData(
     }
     forceCloseRows.push({ channel, check, assessment })
   }
+  const completeNodes = new Set(scan.nodes.filter(n => n.ok && n.chainHash && !n.incompleteChannels && !n.peerError).map(n => n.nodeId))
   for (const row of tlcRows) {
     const { channel, tlc, assessment, check } = row
     if (channel.phase !== 'offchain' || !channel.enabled || channel.peerConnected !== false ||
-        tlc.direction !== 'inbound' || !distantActiveTlc(tlc, now, windowMs) || paid.has(paymentKey(row)) ||
+        tlc.direction !== 'inbound' || tlc.progress !== 'active' || !validTlcData(tlc) || paid.has(paymentKey(row)) ||
         assessment.resolved || isAttention(assessment.severity) || !freshTrace(check, scan.scannedAt) ||
         check?.report?.status !== 'fundingLive') continue
+    const distant = distantActiveTlc(tlc, now, windowMs)
+    if (!distant && (!completeNodes.has(channel.nodeId) || check.report.remaining || check.report.steps.length ||
+        !peerFundsOnly(row, byPayment.get(paymentKey(row))!, onchainExposure, scan.scannedAt))) continue
     assessment.severity = 'info'
-    assessment.reasons = ['inboundPeerOffline', ...assessment.reasons.filter(r => r !== 'healthy')]
+    assessment.reasons = [distant ? 'inboundPeerOffline' : 'peerFundedInbound', ...assessment.reasons.filter(r => r !== 'healthy')]
   }
   tlcRows.sort(compareTlcRows)
   forceCloseRows.sort(compareForceCloseRows)

@@ -1,7 +1,7 @@
 import type { CommitmentSettlementReport } from './ckb'
 import {
   channelKey, checkKeyOf, freshTrace, isAttention, isCooperativeSpend, isForceClosePhase, positiveAmount, settlementOutcome,
-  validTlcData, zeroTlcBalances,
+  isInformationalDisconnect, validTlcData, zeroTlcBalances,
   type ForceCloseResult, type OnchainCheck, type PaymentRoute, type PaymentVerdict, type TlcMonitorData,
   type TlcMonitorScan, type TlcReason, type TlcRow,
 } from './tlcMonitor'
@@ -143,7 +143,7 @@ export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, On
     if (a.resolved) continue
     node.openTlcs++
     if (!isForceClosePhase(c.phase)) {
-      if (c.peerConnected === false && !a.reasons.includes('inboundPeerOffline')) {
+      if (c.peerConnected === false && !isInformationalDisconnect(a)) {
         const offlineOnly = c.phase === 'offchain' && tlc.progress === 'active' && validTlcData(tlc) &&
           !isAttention(a.severity) && !paid.has(channelKey(c, tlc.paymentHash)) &&
           freshTrace(row.check, scan.scannedAt) && row.check?.report?.status === 'fundingLive'
@@ -209,6 +209,7 @@ export function inspectTlcSafety(scan: TlcMonitorScan, checks: Record<string, On
       awaitingHtlcs: data.forceCloseRows.filter(row => row.assessment.result === 'awaitingHtlcs').length,
       possibleTlcWaits: data.forceCloseRows.filter(row => row.assessment.result === 'possibleTlcWait').length,
       distantInboundDisconnects: data.tlcRows.filter(row => row.assessment.reasons.includes('inboundPeerOffline')).length,
+      peerFundedInboundDisconnects: data.tlcRows.filter(row => row.assessment.reasons.includes('peerFundedInbound')).length,
     },
     checkedChannels, channels: scan.channels.length, nodes,
   }
