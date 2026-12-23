@@ -1,5 +1,5 @@
 import type { CommitmentHtlc, CommitmentSettlementReport } from './ckb'
-import { formatJson, hexToNumberMaybe } from './format'
+import { formatJson, hexToNumberMaybe } from './format.ts'
 
 export type TlcSeverity = 'danger' | 'warning' | 'info' | 'ok'
 
@@ -329,7 +329,7 @@ function canonicalTlcId(id: string | null): string | null {
   return id != null && /^(0x[\da-f]+|\d+)$/i.test(id) ? BigInt(id).toString() : null
 }
 
-function channelKey(channel: MonitoredChannel, id: string): string {
+export function channelKey(channel: MonitoredChannel, id: string): string {
   return JSON.stringify([channel.nodeId, channel.chainHash?.toLowerCase(), id.toLowerCase()])
 }
 
@@ -399,7 +399,7 @@ function pairForwardingLegs(channels: MonitoredChannel[]): Map<MonitoredTlc, Leg
   return pairs
 }
 
-function zeroTlcBalances(channel: MonitoredChannel) {
+export function zeroTlcBalances(channel: MonitoredChannel) {
   const zero = (value: string | null) => value != null && /^(?:0x)?0+$/i.test(value)
   return zero(channel.offeredTlcBalance) && zero(channel.receivedTlcBalance)
 }
@@ -966,7 +966,7 @@ export function settlementOutcome(row: TlcRow) {
   return row.assessment.locked ? 'locked' : 'unknown'
 }
 
-function isCooperativeSpend(report: CommitmentSettlementReport | null | undefined) {
+export function isCooperativeSpend(report: CommitmentSettlementReport | null | undefined) {
   return report?.status === 'cooperative' && report.commitmentTxStatus === 'committed' &&
     validHash(report.commitmentTxHash ?? '') && !report.truncated && !report.remaining && !report.liveCell && !report.steps.length
 }
@@ -1039,7 +1039,7 @@ function compareRoutes(a: PaymentRoute, b: PaymentRoute): number {
     compareTlcRows(urgent(a), urgent(b))
 }
 
-function freshTrace(check: OnchainCheck | null, scannedAt: number) {
+export function freshTrace(check: OnchainCheck | null, scannedAt: number) {
   return check?.status === 'done' && !check.error && check.checkedAt >= scannedAt && check.report &&
     !check.report.truncated && check.report.steps.every(s => s.parsed && !s.revocation)
 }

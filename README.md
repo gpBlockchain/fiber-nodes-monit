@@ -119,7 +119,7 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 
 ## GitHub Actions 巡检与 Discord 通知
 
-[Fiber TLC 巡检](.github/workflows/fiber-tlc-inspection.yml) 每 4 小时运行一次 `./fiber-monitor check`。北京时间计划在 00:17、04:17、08:17、12:17、16:17、20:17 启动，每次发一条消息。工作流进入默认分支后，[GitHub Actions 定时触发](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)才会生效。队列繁忙时可能延迟。
+[Fiber TLC 巡检](.github/workflows/fiber-tlc-inspection.yml) 每 4 小时运行一次 `./fiber-monitor check`。北京时间计划在 00:17、04:17、08:17、12:17、16:17、20:17 启动，每次发一份摘要，明细较多时分页。工作流进入默认分支后，[GitHub Actions 定时触发](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)才会生效。队列繁忙时可能延迟。
 
 1. 进入 **Settings → Secrets and variables → Actions → New repository secret**，添加 `DISCORD_WEBHOOK_URL`，值为目标频道的完整 Discord Webhook URL。
 2. 将每组只读令牌单独存入 `FIBER_NODE_TOKEN_1`、`FIBER_NODE_TOKEN_2`、`FIBER_NODE_TOKEN_3`，只需添加实际使用的 Secret。再将以下格式的节点清单存入 `FIBER_NODES_JSON`。同组节点可引用相同的 `tokenEnv`，免认证节点可省略该字段。节点名会出现在 Discord 中，请使用方便辨认的别名。
@@ -153,9 +153,17 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 | Discord 消息 | 触发条件 | 提醒指定用户 | CI |
 |---|---|---|---|
 | 🔴 疑似亏损 | 同一次转发中，下游凭原像领取且上游已超时退款 | 是 | 失败 |
-| 🟠 资金风险 | 已付未核实、出站超时、强关异常等危险或警告 | 是 | 失败 |
+| 🟠 资金风险 | 已付未核实、出站临期或超时、本方余额逾期未领等 | 每轮 | 失败 |
+| 🟠 巡检异常 | 巡检不完整、配置、执行或归档失败 | 每轮 | 失败 |
+| 🟠 节点状态异常 | 新增、复发、升级或无法与上轮可靠比对 | 是 | 失败 |
+| 🔵 节点状态摘要 | 仅有持续的节点状态异常，可同时有待核实项 | 否 | 通过 |
 | 🟡 待核实摘要 | 巡检完整，仅有转发不匹配、收付结果未知等待核实记录 | 否 | 通过 |
 | 🟢 巡检正常 | 巡检完整且未发现风险，含默认按已处理展示的空查询及正常等待 HTLC 的强关通道 | 否 | 通过 |
+
+**哪些异常只提醒一次？** 仅限以下两类节点状态。网页和 CLI 保留本轮警告。Discord 按每条通道或每笔 TLC 与上一轮已送达的完整巡检比较。原样持续的异常保留明细。恢复后复发、出现新的异常 TLC、进入更紧急的到期阶段都会重新提醒。无法确认上一轮送达或缺少可信记录时也提醒。资金风险和巡检失败不受此规则影响。
+
+- Fiber 还在 `ShuttingDown` 等待关闭交易确认，但链上已确认协商关闭，通道无 TLC、无转发引用、双向 TLC 锁定余额均为零。
+- 已确认 funding 存活的就绪通道有未结 TLC 且对端断连。只有该 TLC 没有独立的资金预警，且同节点同链同一支付未见下游付款凭据时，断连才单列为节点状态。
 
 以下两种情况在网页和 Discord 中仅作提示，计入未结 TLC，单独出现时不触发 @。每轮巡检重新判断，默认要求距到期超过 220 分钟（安全窗口 160 分钟加提前预警 60 分钟）。进入窗口后，若断连或结算停滞仍持续，恢复警告。CI 每 4 小时运行，可能在到期后才观察到变化。
 

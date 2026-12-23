@@ -4,7 +4,7 @@ import { copyToClipboard } from '../lib/clipboard'
 import { shorten } from '../lib/format'
 import { useT, type Translations } from '../lib/i18n'
 import type { InspectionFinding, TlcInspection } from '../lib/tlcInspection'
-import { inspectionNotes, summarizeInspection } from '../lib/inspectionSummary'
+import { inspectionNotes, isNodeStatus, summarizeInspection } from '../lib/inspectionSummary'
 import {
   checkKeyOf, formatDurationShort, isAttention, isForceClosePhase, isOnchainTlcPhase,
   matchesPaymentFilter, paymentFilters, settlementOutcome, type PaymentFilter,
@@ -377,7 +377,8 @@ function InspectionSummary({ result, onSelect, onCloses, defaultExpanded }: Insp
           {expanded ? labels.hideDetails : labels.showDetails}
         </button>
       </header>
-      {(summary.reviews > 0 || processed.length > 0 || monitoring.length > 0) && <div className="inspectionFoot">
+      {(summary.nodeIssues > 0 || summary.reviews > 0 || processed.length > 0 || monitoring.length > 0) && <div className="inspectionFoot">
+        {summary.nodeIssues > 0 && <span>{labels.nodeIssues(summary.nodeIssues)}</span>}
         {summary.reviews > 0 && <span>{labels.reviews(summary.reviews, summary.reviewPayments)}</span>}
         {monitoring.map(note => <span key={note} data-level="info">{note}</span>)}
         {processed.map(note => <span key={note}>{note}</span>)}
@@ -393,7 +394,7 @@ function InspectionSummary({ result, onSelect, onCloses, defaultExpanded }: Insp
           {node.findings.length > 0 && <div className="inspectionFindings">
             {node.findings.map((item, i) => (
               <div className="inspectionLine" key={i} data-verdict={item.level}>
-                <strong>{labels.verdict[item.level]}</strong>
+                <strong>{isNodeStatus(item) ? labels.notice.node : labels.verdict[item.level]}</strong>
                 <span>{reasonText(item)}</span>
                 {item.paymentHash && (
                   <button className="btn btnGhost" title={item.paymentHash} onClick={() => onSelect(item.paymentHash!)}>

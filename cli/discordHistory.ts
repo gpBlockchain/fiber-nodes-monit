@@ -1,9 +1,14 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { isNodeStatus } from '../src/lib/inspectionSummary.ts'
+import { WARNING_LEAD_MS } from '../src/lib/tlcMonitor.ts'
+import type { InspectionFinding } from '../src/lib/tlcInspection'
 import { openReport } from './history.ts'
+import { validHash } from './discordPayments.ts'
 
 export type CheckReport = ReturnType<typeof openReport>
+export type NoticeFinding = InspectionFinding & { statusChange?: 'new' | 'escalated' | 'ongoing' }
 export type Payment = NonNullable<CheckReport['payments']>[number]
 type Route = Payment['routes'][number]
 export type Leg = NonNullable<Route['inbound']>
@@ -62,33 +67,121 @@ export function historyLookup(report: CheckReport) {
 
 type Artifact = { id: number; name: string; expired: boolean; size_in_bytes: number; workflow_run?: { id: number; head_branch: string } }
 
+function statusIdentity(report: CheckReport, node: string, f: InspectionFinding) {
+  if (f.level !== 'warning' || !validHash(f.channelId)) return null
+  const key = (chain: string | null, point: { txHash: string; index: number } | null | undefined, ...fields: unknown[]) =>
+    validHash(chain) && point && validHash(point.txHash) && Number.isSafeInteger(point.index) && point.index >= 0
+      ? JSON.stringify([node, chain, f.channelId, point.txHash, point.index, f.reason, ...fields]) : null
+  if (f.reason === 'chainConflict' && f.forceClose) {
+    const matches = report.forceCloses?.filter(c => c.node === node && c.channelId === f.channelId)
+    if (matches?.length !== 1) return null
+    const [c] = matches
+    return c.result === 'cooperativeOnchain' && c.channelPhase === 'forceClosing' &&
+      c.paymentHashes.length === 0 && validHash(c.commitmentTxHash)
+      ? key(c.chainHash, c.fundingOutpoint, c.commitmentTxHash) : null
+  }
+  if (f.reason !== 'peerDisconnected' || !validHash(f.paymentHash) || !f.tlcId || !f.expiryMs ||
+      (f.direction !== 'inbound' && f.direction !== 'outbound')) return null
+  const matches = report.payments?.filter(p => p.paymentHash === f.paymentHash).flatMap(p => p.routes)
+    .filter(r => {
+      const leg = f.direction === 'inbound' ? r.inbound : r.outbound
+      return r.node === node && leg?.channelId === f.channelId && leg?.tlcId === f.tlcId &&
+        leg?.expiryMs === f.expiryMs && leg?.onchain.channelStatus === 'fundingLive'
+    })
+  if (matches?.length !== 1) return null
+  const [r] = matches
+  const leg = f.direction === 'inbound' ? r.inbound : r.outbound
+  return key(r.chainHash, leg?.onchain.fundingOutpoint, f.direction, f.paymentHash, f.tlcId, f.expiryMs,
+    leg?.asset, leg?.amount, leg?.forwardingChannelId, leg?.forwardingTlcId)
+}
+
+function urgency(report: CheckReport, f: InspectionFinding) {
+  if (!f.expiryMs) return 0
+  const left = f.expiryMs - report.assessedAtMs
+  const windowMs = report.windowMinutes * 60_000
+  return left <= 0 ? 3 : left <= windowMs ? 2 : left <= windowMs + WARNING_LEAD_MS ? 1 : 0
+}
+
+export function compareNodeStatus(current: CheckReport, previous: CheckReport) {
+  if (previous.scannedAtMs >= current.scannedAtMs || [current, previous].some(report =>
+    report.status !== 'complete' || !Number.isSafeInteger(report.assessedAtMs) || !report.windowMinutes ||
+    new Set(report.nodes.map(n => n.node)).size !== report.nodes.length ||
+    report.nodes.some(n => !n.complete || !n.findings || n.findingCount !== n.findings.length))) return
+  const before = new Map<string, number>()
+  for (const n of previous.nodes) for (const f of n.findings ?? []) {
+    const id = statusIdentity(previous, n.node, f)
+    if (id) before.set(id, urgency(previous, f))
+  }
+  for (const n of current.nodes) for (const f of n.findings ?? []) {
+    if (!isNodeStatus(f)) continue
+    const id = statusIdentity(current, n.node, f)
+    if (!id) continue
+    const last = before.get(id)
+    const finding: NoticeFinding = f
+    finding.statusChange = last == null ? 'new' : urgency(current, f) > last ? 'escalated' : 'ongoing'
+  }
+}
+
+type Run = { id: number; run_attempt: number; status: string; updated_at: string }
+
+export function lastDeliveredRun(api: (path: string) => Buffer, env: NodeJS.ProcessEnv) {
+  if (env.GITHUB_REF !== 'refs/heads/main') return
+  const { workflow_runs: runs } = JSON.parse(api('/workflows/fiber-tlc-inspection.yml/runs?branch=main&per_page=25').toString()) as { workflow_runs: Run[] }
+  const candidates = runs.filter(r => String(r.id) !== env.GITHUB_RUN_ID && r.status === 'completed')
+  const attempt = Number(env.GITHUB_RUN_ATTEMPT)
+  if (Number.isSafeInteger(attempt) && attempt > 1 && /^\d+$/.test(env.GITHUB_RUN_ID ?? '')) {
+    const prior = JSON.parse(api('/runs/' + env.GITHUB_RUN_ID + '/attempts/' + (attempt - 1)).toString()) as Run
+    if (prior.status === 'completed') candidates.push(prior)
+  }
+  const last = candidates.sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0]
+  if (!last || !Number.isSafeInteger(last.id) || !Number.isSafeInteger(last.run_attempt)) return
+  const { jobs } = JSON.parse(api('/runs/' + last.id + '/attempts/' + last.run_attempt + '/jobs').toString()) as {
+    jobs: { steps: { name: string; conclusion: string }[] }[]
+  }
+  if (jobs.some(job => job.steps.some(s => s.name === '发送 Discord 巡检结果' && s.conclusion === 'success'))) return last
+}
+
 export function enrichFromArchives(report: CheckReport, dir: string, repo: string, key: string) {
   const lookup = historyLookup(report)
-  if (!lookup.pending.size) return
+  const hasStatus = report.nodes.some(n => n.findings?.some(isNodeStatus))
+  if (!lookup.pending.size && !hasStatus) return
   const total = lookup.pending.size
   const deadline = Date.now() + 75_000
-  const api = (path: string) => execFileSync('gh', ['api', 'repos/' + repo + '/actions/artifacts' + path], {
+  const api = (path: string) => execFileSync('gh', ['api', 'repos/' + repo + '/actions' + path], {
     timeout: 12_000, maxBuffer: 8_000_000, stdio: ['ignore', 'pipe', 'ignore'],
     env: { PATH: process.env.PATH, HOME: process.env.HOME, GH_TOKEN: process.env.GH_TOKEN },
   })
+  let baseline: Run | undefined
+  if (hasStatus) {
+    try {
+      baseline = lastDeliveredRun(api, process.env)
+    } catch {
+      console.log('无法确认上轮通知是否送达，本轮保留提醒。')
+    }
+  }
   const zip = join(dir, 'fiber-history.zip')
-  for (let page = 1; page <= 2 && lookup.pending.size && Date.now() < deadline; page++) {
-    const { artifacts } = JSON.parse(api('?per_page=100&page=' + page).toString()) as { artifacts: Artifact[] }
+  for (let page = 1; page <= 2 && (lookup.pending.size || baseline) && Date.now() < deadline; page++) {
+    const { artifacts } = JSON.parse(api('/artifacts?per_page=100&page=' + page).toString()) as { artifacts: Artifact[] }
     for (const item of artifacts) {
-      if (!lookup.pending.size || Date.now() >= deadline) break
+      if ((!lookup.pending.size && !baseline) || Date.now() >= deadline) break
       const run = item.workflow_run
       const attempt = /^fiber-tlc-history-(\d+)$/.exec(item.name)?.[1]
       if (!attempt || item.expired || item.size_in_bytes > 8_000_000 || run?.head_branch !== 'main' ||
-          !Number.isSafeInteger(item.id) || !Number.isSafeInteger(run.id) || String(run.id) === process.env.GITHUB_RUN_ID) continue
+          !Number.isSafeInteger(item.id) || !Number.isSafeInteger(run.id)) continue
+      const compare = baseline?.id === run.id && String(baseline.run_attempt) === attempt
+      if (!compare && (!lookup.pending.size || String(run.id) === process.env.GITHUB_RUN_ID)) continue
       try {
-        writeFileSync(zip, api('/' + item.id + '/zip'), { mode: 0o600 })
+        writeFileSync(zip, api('/artifacts/' + item.id + '/zip'), { mode: 0o600 })
         const file = execFileSync('unzip', ['-p', zip, 'fiber-check-' + run.id + '-' + attempt + '.enc'], {
           timeout: 3000, maxBuffer: 8_000_000, stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: process.env.PATH },
         })
-        lookup.apply(openReport(file, key))
+        const previous = openReport(file, key)
+        if (compare) compareNodeStatus(report, previous)
+        lookup.apply(previous)
       } catch {
         continue
       } finally {
+        if (compare) baseline = undefined
         rmSync(zip, { force: true })
       }
     }

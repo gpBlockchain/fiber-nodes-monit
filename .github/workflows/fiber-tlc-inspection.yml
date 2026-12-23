@@ -47,7 +47,7 @@ jobs:
           code=0
           ./fiber-monitor check --fail-on warning --evidence > "$RUNNER_TEMP/fiber-check.json" || code=$?
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
-          exit "$code"
+          if [ "$code" -ne 4 ]; then exit "$code"; fi
 
       - name: 加密巡检报告和收付凭据
         id: archive
@@ -73,6 +73,7 @@ jobs:
           retention-days: 30
 
       - name: 发送 Discord 巡检结果
+        id: notify
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         env:
@@ -82,3 +83,7 @@ jobs:
           ARCHIVE_OUTCOME: ${{ steps.archive.outcome }}
           UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
         run: node cli/discord.ts
+
+      - name: 检查本轮是否需要处理
+        if: ${{ !cancelled() && steps.notify.outputs.alert != 'false' }}
+        run: exit 1

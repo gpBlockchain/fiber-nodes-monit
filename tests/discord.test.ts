@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildNotification, sendDiscord } from '../cli/discord'
+import { compareNodeStatus, lastDeliveredRun } from '../cli/discordHistory'
 
 const mockWebhook = 'https://discord.com/api/webhooks/123456789/mock-token?thread_id=123'
 const success = { CHECK_EXIT_CODE: '0', CHECK_OUTCOME: 'success', GITHUB_RUN_ID: '123', GITHUB_REPOSITORY: 'owner/repo' }
@@ -316,4 +317,96 @@ test('a channel alert distinguishes linked payments and a closure without any TL
   const other = await buildNotification(JSON.stringify(related), failure)
   assert.ok(other.content.includes(hash(200)))
   assert.match(other.content, /关联通道/)
+})
+
+test('only the last completed main attempt with a confirmed Discord delivery can suppress an alert', () => {
+  const env = { GITHUB_REF: 'refs/heads/main', GITHUB_RUN_ID: '3', GITHUB_RUN_ATTEMPT: '1' }
+  const run = (id: number) => ({ id, run_attempt: 1, updated_at: String(id), status: 'completed' })
+  const requests: string[] = []
+  let conclusion = 'failure'
+  const api = (path: string) => {
+    requests.push(path)
+    if (path.startsWith('/workflows/')) return Buffer.from(JSON.stringify({ workflow_runs: [run(1), run(3), run(2)] }))
+    if (path === '/runs/3/attempts/1') return Buffer.from(JSON.stringify(run(3)))
+    return Buffer.from(JSON.stringify({ jobs: [{ steps: [{ name: '发送 Discord 巡检结果', conclusion }] }] }))
+  }
+  assert.equal(lastDeliveredRun(api, { ...env, GITHUB_REF: 'refs/heads/dev' }), undefined)
+  assert.equal(requests.length, 0)
+  assert.equal(lastDeliveredRun(api, env), undefined)
+  assert.equal(requests.at(-1), '/runs/2/attempts/1/jobs')
+  assert.equal(requests.length, 2)
+  conclusion = 'success'
+  assert.equal(lastDeliveredRun(api, env)?.id, 2)
+  assert.equal(lastDeliveredRun(api, { ...env, GITHUB_RUN_ATTEMPT: '2' })?.id, 3)
+  assert.equal(requests.at(-1), '/runs/3/attempts/1/jobs')
+})
+
+function offlineReport(minutesLeft: number) {
+  const { current, hash } = relayEvidence()
+  const payment = current.payments[0]
+  const route = payment.routes[1]
+  const leg = route.inbound!
+  const scannedAtMs = leg.expiryMs - minutesLeft * 60_000
+  leg.onchain = { status: 'done', channelStatus: 'fundingLive', outcome: 'unknown',
+    fundingOutpoint: { txHash: hash(50), index: 0 } }
+  const finding = { level: 'warning', reason: 'peerDisconnected', nodeStatus: 'peerOffline',
+    paymentHash: payment.paymentHash, channelId: hash(1), direction: 'inbound', tlcId: '1', expiryMs: leg.expiryMs }
+  const node = { ...current.nodes[0], verdict: 'warning', findings: [finding, ...current.nodes[0].findings], findingCount: 2 }
+  return { ...current, verdict: 'warning', nodes: [node, current.nodes[1]], counts: { ...current.counts, findings: 2 },
+    scannedAtMs, assessedAtMs: scannedAtMs, windowMinutes: 160 }
+}
+
+test('only the same delivered node warning stays quiet, escalation and recurrence ping once', async () => {
+  const env = { ...success, CHECK_EXIT_CODE: '4' }
+  for (const [before, after, alert] of [[200, 195, false], [195, 150, true], [150, 1, false], [1, 0, true], [0, -240, false]] as const) {
+    const current = offlineReport(after)
+    compareNodeStatus(current, offlineReport(before))
+    const notice = await buildNotification(JSON.stringify(current), env)
+    const payload = await capture(notice)
+    assert.equal(notice.alert, alert)
+    assert.match(payload.content, alert ? /节点异常升级/ : /持续节点异常/)
+    assert.match(payload.content, /转发未匹配/)
+    assert.equal(payload.content.includes(ping), alert)
+    assert.deepEqual(payload.allowed_mentions.users, alert ? ['802020984097734656'] : undefined)
+  }
+  for (const mutate of [
+    r => r.nodes[0].node = 'other',
+    r => r.nodes[0].findings[0].tlcId = '3',
+    r => r.nodes[0].findings[0].paymentHash = r.nodes[0].findings[0].channelId,
+    r => r.nodes[0].findings[0].direction = 'outbound',
+    r => r.payments[0].routes[1].inbound.onchain.fundingOutpoint.index++,
+    r => r.payments[0].routes[1].chainHash = r.nodes[0].findings[0].channelId,
+    r => r.status = 'partial',
+    r => r.nodes[0].complete = false,
+    r => r.scannedAtMs += 300_000,
+  ]) {
+    const current = offlineReport(-2)
+    const previous = offlineReport(-1)
+    mutate(previous)
+    compareNodeStatus(current, previous)
+    assert.equal((await buildNotification(JSON.stringify(current), env)).alert, true, mutate.toString())
+  }
+})
+
+test('recurring node issues never silence financial risk, incomplete checks or archive failures', async () => {
+  const env = { ...success, CHECK_EXIT_CODE: '4' }
+  const current = offlineReport(-2)
+  compareNodeStatus(current, offlineReport(-1))
+  for (const reason of ['paidUnverified', 'nearThreshold', 'settlementNotStarted', 'ownBalanceUnclaimed', 'chainConflict', 'amountShortfall']) {
+    const mixed = structuredClone(current)
+    Object.assign(mixed.nodes[0].findings[1], { level: 'warning', reason, statusChange: 'ongoing', nodeStatus: 'peerOffline' })
+    const notice = await buildNotification(JSON.stringify(mixed), env)
+    assert.ok(notice.alert && notice.content.includes(ping))
+    assert.match(notice.content, /资金风险/)
+  }
+  for (const counts of [{ paidAtRisk: 1 }, { possibleLoss: 1 }, { findings: 3 }, { incompleteNodes: 1 }]) {
+    const mixed = { ...current, counts: { ...current.counts, ...counts } }
+    assert.equal((await buildNotification(JSON.stringify(mixed), env)).alert, true)
+  }
+  for (const o of [{ ARCHIVE_OUTCOME: 'failure' }, { UPLOAD_OUTCOME: 'skipped' }, { CHECK_EXIT_CODE: '3' },
+    { CHECK_OUTCOME: 'failure' }]) {
+    const notice = await buildNotification(JSON.stringify(current), { ...env, ...o })
+    assert.ok(notice.alert && notice.content.includes(ping))
+    assert.match(notice.content, /巡检异常/)
+  }
 })
