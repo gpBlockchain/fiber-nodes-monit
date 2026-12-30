@@ -737,3 +737,134 @@ test('overview uses environment, timeouts and invalid channel data are node fail
   assert.match(failure.result.nodes[0].error, /timeout/)
   assert.match(failure.result.nodes[1].error, /list_channels/)
 })
+
+test('CLI invoices rejects invalid options before contacting nodes', () => {
+  const node = ['--node', 'http://127.0.0.1:8227']
+  for (const args of [
+    ['invoices', '--status', 'Unknown'],
+    ['invoices', '--status', ''],
+    ['invoices', '--limit', '0'],
+    ['invoices', '--limit', '501'],
+    ['invoices', '--created-at-start', '200', '--created-at-end', '100'],
+    ['invoices', '--after', '0x1234'],
+    ['invoices', '--after', hash(1), '--node', 'http://127.0.0.1:8228'],
+    ['invoices', '--max-pages', '5'],
+    ['invoices', '--tenant-id', '   '],
+    ['invoices', '--onchain', 'off'],
+    ['tlc', '--status', 'Open'],
+  ]) {
+    assert.throws(() => parseOptions([...args, ...node]))
+  }
+})
+
+test('CLI invoices paginates across empty pages, enforces auth isolation and reports truncation or partial failures', async t => {
+  const calls: { path: string; method: string; auth?: string; params: unknown[] }[] = []
+  const invoiceItem = (n: number, status: string) => ({
+    invoice_address: `fibt1inv${n}`,
+    status,
+    invoice: {
+      currency: 'Fibt',
+      amount: hex(100_000_000 * n),
+      signature: '22'.repeat(65),
+      data: {
+        timestamp: hex(1_700_000_000_000 + n * 1000),
+        payment_hash: hash(n),
+        attrs: [
+          { description: `Hold ${n}` },
+          { expiry_time: '0xe10' },
+          { hash_algorithm: 'sha256' },
+        ],
+      },
+    },
+  })
+  const server = createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const { id, method, params } = JSON.parse(body)
+    const path = req.url!
+    calls.push({ path, method, auth: req.headers.authorization, params })
+    if (path === '/error') {
+      res.end(JSON.stringify({ id, error: { code: -32601, message: testToken } }))
+      return
+    }
+    const arg = (params?.[0] ?? {}) as Record<string, unknown>
+    let result
+    if (!arg.after) {
+      result = { invoices: [], last_cursor: hash(10) }
+    } else if (arg.after === hash(10)) {
+      result = { invoices: [invoiceItem(11, 'Received'), invoiceItem(12, 'Open')], last_cursor: hash(12) }
+    } else {
+      result = { invoices: [], last_cursor: null }
+    }
+    res.end(JSON.stringify({ jsonrpc: '2.0', id, result }))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const addr = server.address()
+  assert.ok(addr && typeof addr !== 'string')
+  const url = 'http://127.0.0.1:' + addr.port
+
+  const allRes = await invoke(
+    [
+      'invoices', '--status', 'Open,Received', '--created-at-start', '1700000000000',
+      '--created-at-end', '0x18bcfe60000', '--tenant-id', 'tenant-a', '--all',
+    ],
+    '',
+    { FIBER_RPC_URL: url + '/ok', FIBER_RPC_TOKEN: testToken },
+  )
+  assert.equal(allRes.code, 0)
+  assert.equal(allRes.result.command, 'invoices')
+  assert.equal(allRes.result.status, 'complete')
+  assert.equal(allRes.result.counts.invoices, 2)
+  assert.equal(allRes.result.counts.byStatus.Received, 1)
+  assert.equal(allRes.result.counts.byStatus.Open, 1)
+  assert.equal(allRes.result.nodes[0].complete, true)
+  assert.equal(allRes.result.nodes[0].pagesScanned, 3)
+  assert.equal(allRes.result.nodes[0].emptyPages, 2)
+  assert.equal(allRes.result.nodes[0].lastCursor, null)
+  assert.equal(allRes.result.nodes[0].invoices[0].paymentHash, hash(11))
+  assert.equal(allRes.result.nodes[0].invoices[0].description, 'Hold 11')
+  assert.ok(calls.every(c => c.method === 'list_invoices' && c.auth === 'Bearer ' + testToken))
+  assert.deepEqual(calls.map(c => c.params[0]), [
+    {
+      statuses: ['Open', 'Received'],
+      created_at_start: '0x18bcfe56800',
+      created_at_end: '0x18bcfe60000',
+      limit: '0x32',
+      tenant_id: 'tenant-a',
+    },
+    {
+      statuses: ['Open', 'Received'],
+      created_at_start: '0x18bcfe56800',
+      created_at_end: '0x18bcfe60000',
+      limit: '0x32',
+      after: hash(10),
+      tenant_id: 'tenant-a',
+    },
+    {
+      statuses: ['Open', 'Received'],
+      created_at_start: '0x18bcfe56800',
+      created_at_end: '0x18bcfe60000',
+      limit: '0x32',
+      after: hash(12),
+      tenant_id: 'tenant-a',
+    },
+  ])
+
+  const truncated = await invoke(['invoices', '--node', 'n1=' + url + '/ok', '--all', '--max-pages', '1', '--summary'])
+  assert.equal(truncated.code, 3)
+  assert.equal(truncated.result.status, 'partial')
+  assert.equal(truncated.result.counts.truncatedScans, 1)
+  assert.equal(truncated.result.nodes[0].truncated, true)
+  assert.equal(truncated.result.nodes[0].lastCursor, hash(10))
+  assert.equal(truncated.result.nodes[0].invoices, undefined)
+
+  const partial = await invoke(['invoices', '--node', 'ok=' + url + '/ok', '--node', 'bad=' + url + '/error'])
+  assert.equal(partial.code, 3)
+  assert.equal(partial.result.status, 'partial')
+  assert.equal(partial.result.counts.failedNodes, 1)
+  assert.equal(partial.result.nodeErrors[0].node, 'bad')
+  assert.equal(partial.result.nodeErrors[0].error, 'list_invoices: RPC error -32601')
+  assert.ok(!JSON.stringify(partial.result).includes(url))
+})

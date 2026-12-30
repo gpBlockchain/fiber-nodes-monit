@@ -1,4 +1,11 @@
 import { formatChannelAmount } from '../src/lib/ckb'
+import {
+  INVOICE_STATUSES,
+  buildListInvoicesParams,
+  countInvoicesByStatus,
+  scanInvoices,
+  type ParsedInvoiceItem,
+} from '../src/lib/invoices'
 import { fetchNodeSummary, runWithConcurrency, scanTlcNodes } from '../src/lib/monitorScan'
 import { inspectTlcSafety } from '../src/lib/tlcInspection'
 import {
@@ -88,6 +95,36 @@ function forceClose({ channel, check, assessment }: ForceCloseRow) {
   }
 }
 
+function invoiceRecord(inv: ParsedInvoiceItem) {
+  return {
+    paymentHash: inv.paymentHash,
+    status: inv.status,
+    currency: inv.currency,
+    amount: inv.amountDecimal,
+    amountHex: inv.amountHex,
+    asset: inv.udtScript ? 'UDT' : 'CKB',
+    createdAtMs: inv.timestampMs,
+    expirySeconds: inv.expirySeconds,
+    expiresAtMs: inv.expiresAtMs,
+    description: inv.description,
+    hashAlgorithm: inv.hashAlgorithm,
+    payeePublicKey: inv.payeePublicKey,
+    finalExpiryDeltaMs: inv.finalExpiryDeltaMs,
+    udtScript: inv.udtScript,
+    fallbackAddr: inv.fallbackAddr,
+    trampolineRouteHint: inv.trampolineRouteHint,
+    features: inv.features.length > 0 ? inv.features : undefined,
+    invoiceAddress: inv.invoiceAddress,
+  }
+}
+
+function safeInvoiceError(err: unknown): string {
+  if (err instanceof Error && err.message.startsWith('list_invoices:')) {
+    return err.message
+  }
+  return 'list_invoices: request failed'
+}
+
 function result<T extends object>(options: Options, scannedAt: number, failed: number, incomplete: boolean, alert: boolean, data: T) {
   const status = failed === options.nodes.length ? 'failed' : failed || incomplete ? 'partial' : 'complete'
   const exitCode = status === 'failed' ? 1 : status === 'partial' ? 3 : alert ? 4 : 0
@@ -111,6 +148,73 @@ export async function run(options: Options) {
     })
     const failed = nodes.filter(n => !n.ok).length
     return result(options, scannedAt, failed, false, false, { nodes, counts: { nodes: nodes.length, failed } })
+  }
+
+  if (options.command === 'invoices') {
+    const scannedAt = Date.now()
+    const filter = {
+      statuses: options.invoiceStatuses,
+      createdAtStartMs: options.invoiceCreatedAtStartMs,
+      createdAtEndMs: options.invoiceCreatedAtEndMs,
+      limit: options.invoiceLimit,
+      after: options.invoiceAfter,
+      tenantId: options.invoiceTenantId,
+    }
+    const rpcParams = buildListInvoicesParams(filter)
+    const nodes = await runWithConcurrency(options.nodes, 10, async (node) => {
+      try {
+        const scan = await scanInvoices(node, filter, {
+          rpc,
+          maxPages: options.invoiceAll ? options.invoiceMaxPages : 1,
+        })
+        const byStatus = countInvoicesByStatus(scan.invoices)
+        return {
+          node: node.name,
+          ok: true as const,
+          complete: scan.complete,
+          truncated: options.invoiceAll ? scan.truncated : false,
+          pagesScanned: scan.pagesScanned,
+          emptyPages: scan.emptyPages,
+          lastCursor: scan.lastCursor,
+          invoiceCount: scan.invoices.length,
+          byStatus,
+          invoices: options.summary ? undefined : scan.invoices.map(invoiceRecord),
+        }
+      } catch (err) {
+        return {
+          node: node.name,
+          ok: false as const,
+          error: safeInvoiceError(err),
+        }
+      }
+    })
+    const failed = nodes.filter((n) => !n.ok)
+    const truncatedScans = nodes.filter((n) => n.ok && n.truncated).length
+    const incompleteScans = nodes.filter((n) => n.ok && !n.complete).length
+    const byStatus: Record<string, number> = {}
+    for (const status of INVOICE_STATUSES) byStatus[status] = 0
+    let totalInvoices = 0
+    for (const n of nodes) {
+      if (!n.ok) continue
+      totalInvoices += n.invoiceCount
+      for (const [k, v] of Object.entries(n.byStatus)) {
+        byStatus[k] = (byStatus[k] ?? 0) + v
+      }
+    }
+    return result(options, scannedAt, failed.length, truncatedScans > 0, false, {
+      filter: rpcParams,
+      allPages: options.invoiceAll,
+      counts: {
+        nodes: nodes.length,
+        failedNodes: failed.length,
+        invoices: totalInvoices,
+        byStatus,
+        incompleteScans,
+        truncatedScans,
+      },
+      nodeErrors: failed.map((n) => ({ node: n.node, error: n.error })),
+      nodes,
+    })
   }
 
   const scan = await scanTlcNodes(options.nodes, new Map(), undefined, rpc, options.hash)

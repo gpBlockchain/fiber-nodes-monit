@@ -11,6 +11,20 @@ import { loadLang, saveLang, translations, I18nContext, useT, type Lang, type Tr
 import PaymentFlows from './components/PaymentFlows'
 import NetworkTopology from './components/NetworkTopology'
 import RelatedChannelRecords, { type RelatedChannel } from './components/RelatedChannelRecords'
+import InvoicesCard from './components/InvoicesCard'
+import {
+  INVOICE_STATUSES,
+  PENDING_INVOICE_STATUSES,
+  buildListInvoicesParams,
+  formatDurationSeconds,
+  formatInvoiceAmountDisplay,
+  invoiceStatusPillClass,
+  parseInvoiceItem,
+  parseListInvoicesResult,
+  parsePositiveLimit,
+  parseTimeInputToMs,
+  type InvoiceStatus,
+} from './lib/invoices'
 import {
   resolveNetworkConfig,
   getLnTxTrace,
@@ -89,6 +103,8 @@ const RPC_QUICK_PRESETS: { method: string; label: string; params: string }[] = [
   { method: 'list_channels', label: 'list_channels (only_pending)', params: JSON.stringify({ only_pending: true }, null, 2) },
   { method: 'list_payments', label: 'list_payments', params: JSON.stringify({}, null, 2) },
   { method: 'list_payments', label: 'list_payments (by status)', params: JSON.stringify({ status: 'Success', limit: '0xf' }, null, 2) },
+  { method: 'list_invoices', label: 'list_invoices', params: JSON.stringify({}, null, 2) },
+  { method: 'list_invoices', label: 'list_invoices (pending)', params: JSON.stringify({ statuses: ['Open', 'Received'], limit: '0x32' }, null, 2) },
 ]
 
 function formatAmountWithHex(value: unknown): string {
@@ -339,7 +355,7 @@ function App() {
   const [rpcState, setRpcState] = useState<'idle' | 'pending' | 'success' | 'error'>('idle')
   const [rpcResponse, setRpcResponse] = useState('')
 
-  const [ncActiveOp, setNcActiveOp] = useState<'connect_peer' | 'open_channel' | 'new_invoice' | 'send_payment' | 'shutdown_channel' | 'get_payment' | 'get_invoice'>('connect_peer')
+  const [ncActiveOp, setNcActiveOp] = useState<'connect_peer' | 'open_channel' | 'new_invoice' | 'send_payment' | 'shutdown_channel' | 'get_payment' | 'get_invoice' | 'list_invoices'>('connect_peer')
   const [ncState, setNcState] = useState<'idle' | 'pending' | 'success' | 'error'>('idle')
   const [ncResult, setNcResult] = useState('')
   const [ncResultObj, setNcResultObj] = useState<unknown>(null)
@@ -361,6 +377,13 @@ function App() {
   const [ncShutdownForce, setNcShutdownForce] = useState(false)
   const [ncGetPaymentHash, setNcGetPaymentHash] = useState('')
   const [ncGetInvoiceHash, setNcGetInvoiceHash] = useState('')
+  const [ncGetInvoiceTenant, setNcGetInvoiceTenant] = useState('')
+  const [ncListInvStatuses, setNcListInvStatuses] = useState<InvoiceStatus[]>([])
+  const [ncListInvLimit, setNcListInvLimit] = useState('0xf')
+  const [ncListInvAfter, setNcListInvAfter] = useState('')
+  const [ncListInvStart, setNcListInvStart] = useState('')
+  const [ncListInvEnd, setNcListInvEnd] = useState('')
+  const [ncListInvTenant, setNcListInvTenant] = useState('')
   const [ncNodeInfo, setNcNodeInfo] = useState<JsonObj | null>(null)
   const [ncNodeInfoState, setNcNodeInfoState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
   const [ncNodeInfoError, setNcNodeInfoError] = useState('')
@@ -1220,7 +1243,21 @@ function App() {
           break
         case 'get_invoice':
           method = 'get_invoice'
-          params = { payment_hash: ncGetInvoiceHash.trim() }
+          params = {
+            payment_hash: ncGetInvoiceHash.trim(),
+            ...(ncGetInvoiceTenant.trim() ? { tenant_id: ncGetInvoiceTenant.trim() } : {}),
+          }
+          break
+        case 'list_invoices':
+          method = 'list_invoices'
+          params = buildListInvoicesParams({
+            statuses: ncListInvStatuses.length > 0 ? ncListInvStatuses : undefined,
+            limit: ncListInvLimit.trim() ? parsePositiveLimit(ncListInvLimit) : undefined,
+            after: ncListInvAfter.trim() || undefined,
+            createdAtStartMs: parseTimeInputToMs(ncListInvStart),
+            createdAtEndMs: parseTimeInputToMs(ncListInvEnd),
+            tenantId: ncListInvTenant.trim() || undefined,
+          })
           break
       }
       const result = await callFiberRpc<unknown>(selectedNode, method, params)
@@ -1232,7 +1269,7 @@ function App() {
       setNcResult(err instanceof Error ? err.message : String(err))
       setNcResultObj(null)
     }
-  }, [selectedNode, ncActiveOp, ncConnectAddr, ncConnectSave, ncOpenPubkey, ncOpenAmount, ncOpenPublic, ncInvoiceAmount, ncInvoiceCurrency, ncInvoiceDesc, ncInvoiceHashAlgo, ncPayInvoice, ncPayKeysend, ncPayTarget, ncPayAmount, ncShutdownChannelId, ncShutdownForce, ncGetPaymentHash, ncGetInvoiceHash])
+  }, [selectedNode, ncActiveOp, ncConnectAddr, ncConnectSave, ncOpenPubkey, ncOpenAmount, ncOpenPublic, ncInvoiceAmount, ncInvoiceCurrency, ncInvoiceDesc, ncInvoiceHashAlgo, ncPayInvoice, ncPayKeysend, ncPayTarget, ncPayAmount, ncShutdownChannelId, ncShutdownForce, ncGetPaymentHash, ncGetInvoiceHash, ncGetInvoiceTenant, ncListInvStatuses, ncListInvLimit, ncListInvAfter, ncListInvStart, ncListInvEnd, ncListInvTenant])
 
   const [tlcSettings, setTlcSettings] = useState<TlcMonitorSettings>(() => loadTlcMonitorSettings())
   const [tlcScan, setTlcScan] = useState<TlcMonitorScan | null>(null)
@@ -2634,6 +2671,8 @@ function App() {
               )}
             </div>
           </section>
+
+          <InvoicesCard key={selectedNode?.id ?? 'none'} selectedNode={selectedNode ?? null} />
           </div>
         ) : null}
 
@@ -3235,6 +3274,7 @@ function App() {
                         ['send_payment', '💸', 'Send Payment'],
                         ['get_payment', '🔍', 'Get Payment'],
                         ['get_invoice', '📋', 'Get Invoice'],
+                        ['list_invoices', '📑', 'List Invoices'],
                         ['shutdown_channel', '🚪', 'Shutdown Channel'],
                       ] as const).map(([op, icon, label]) => (
                         <button
@@ -3447,6 +3487,140 @@ function App() {
                               placeholder="0x..."
                             />
                           </div>
+                          <div className="field">
+                            <div className="label">{t.ncInvoiceTenantId}</div>
+                            <input
+                              className="input"
+                              value={ncGetInvoiceTenant}
+                              onChange={(e) => setNcGetInvoiceTenant(e.target.value)}
+                              placeholder={t.invoicesTenantPlaceholder}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {ncActiveOp === 'list_invoices' && (
+                        <div className="ncForm">
+                          <div className="ncFormTitle">
+                            <span style={{ fontSize: 18 }}>📑</span> List Invoices
+                          </div>
+                          <div className="ncFormDesc">{t.listInvoicesDesc}</div>
+                          <div className="field">
+                            <div className="label">Statuses</div>
+                            <div className="invChipRow">
+                              <button
+                                type="button"
+                                className={`invChip ${ncListInvStatuses.length === 0 ? 'invChipActive' : ''}`}
+                                onClick={() => setNcListInvStatuses([])}
+                              >
+                                {t.invoicesFilterAll}
+                              </button>
+                              <button
+                                type="button"
+                                className={`invChip ${
+                                  ncListInvStatuses.length === PENDING_INVOICE_STATUSES.length &&
+                                  PENDING_INVOICE_STATUSES.every((s) => ncListInvStatuses.includes(s))
+                                    ? 'invChipActive'
+                                    : ''
+                                }`}
+                                onClick={() => {
+                                  setNcListInvStatuses([...PENDING_INVOICE_STATUSES])
+                                  if (!ncListInvLimit.trim() || ncListInvLimit.trim() === '0xf') {
+                                    setNcListInvLimit('0x32')
+                                  }
+                                }}
+                              >
+                                {t.ncPendingPreset}
+                              </button>
+                              <span className="invChipDivider" />
+                              {INVOICE_STATUSES.map((status) => {
+                                const active = ncListInvStatuses.includes(status)
+                                return (
+                                  <button
+                                    key={status}
+                                    type="button"
+                                    className={`invChip ${active ? 'invChipActive' : ''}`}
+                                    onClick={() => {
+                                      setNcListInvStatuses((prev) => {
+                                        const next = prev.includes(status)
+                                          ? prev.filter((s) => s !== status)
+                                          : INVOICE_STATUSES.filter((s) => s === status || prev.includes(s))
+                                        return next.length === INVOICE_STATUSES.length ? [] : next
+                                      })
+                                    }}
+                                  >
+                                    {status}
+                                  </button>
+                                )
+                              })}
+                            </div>
+                            <div className="smallNote">{t.ncListInvoicesStatusesHint}</div>
+                          </div>
+                          <div className="ncFormRow">
+                            <div className="field" style={{ flex: 1 }}>
+                              <div className="label">Limit (hex or decimal)</div>
+                              <input
+                                className="input"
+                                value={ncListInvLimit}
+                                onChange={(e) => setNcListInvLimit(e.target.value)}
+                                placeholder="0xf"
+                              />
+                              <div className="smallNote">{t.ncListInvoicesLimitHint}</div>
+                            </div>
+                            <div className="field" style={{ flex: 1 }}>
+                              <div className="label">Tenant ID (optional)</div>
+                              <input
+                                className="input"
+                                value={ncListInvTenant}
+                                onChange={(e) => setNcListInvTenant(e.target.value)}
+                                placeholder={t.invoicesTenantPlaceholder}
+                              />
+                              <div className="smallNote">{t.ncListInvoicesTenantHint}</div>
+                            </div>
+                          </div>
+                          <div className="field">
+                            <div className="label">After (Payment Hash Cursor)</div>
+                            <div style={{ display: 'flex', gap: 8 }}>
+                              <input
+                                className="input"
+                                value={ncListInvAfter}
+                                onChange={(e) => setNcListInvAfter(e.target.value)}
+                                placeholder="0x..."
+                              />
+                              {ncListInvAfter ? (
+                                <button
+                                  type="button"
+                                  className="btn btnGhost"
+                                  style={{ padding: '6px 10px', fontSize: 11, flexShrink: 0 }}
+                                  onClick={() => setNcListInvAfter('')}
+                                >
+                                  {t.ncClear}
+                                </button>
+                              ) : null}
+                            </div>
+                            <div className="smallNote">{t.ncListInvoicesAfterHint}</div>
+                          </div>
+                          <div className="ncFormRow">
+                            <div className="field" style={{ flex: 1 }}>
+                              <div className="label">created_at_start (optional)</div>
+                              <input
+                                className="input"
+                                value={ncListInvStart}
+                                onChange={(e) => setNcListInvStart(e.target.value)}
+                                placeholder="0x... / ms / ISO"
+                              />
+                            </div>
+                            <div className="field" style={{ flex: 1 }}>
+                              <div className="label">created_at_end (optional)</div>
+                              <input
+                                className="input"
+                                value={ncListInvEnd}
+                                onChange={(e) => setNcListInvEnd(e.target.value)}
+                                placeholder="0x... / ms / ISO"
+                              />
+                            </div>
+                          </div>
+                          <div className="smallNote">{t.ncListInvoicesTimeHint}</div>
                         </div>
                       )}
 
@@ -3537,7 +3711,15 @@ function App() {
                       {ncResult}
                     </pre>
                   ) : ncState === 'success' && ncResultObj != null ? (
-                    <NcFormattedResult op={ncResultOp} result={ncResultObj} rawJson={ncResult} />
+                    <NcFormattedResult
+                      op={ncResultOp}
+                      result={ncResultObj}
+                      rawJson={ncResult}
+                      onUseLastCursor={(cursor) => {
+                        setNcActiveOp('list_invoices')
+                        setNcListInvAfter(cursor)
+                      }}
+                    />
                   ) : (
                     <div style={{ padding: '14px 16px' }} className="muted">{t.emptyResponse}</div>
                   )}
@@ -3606,16 +3788,27 @@ function NcResultKV({ label, value, mono }: { label: string; value: React.ReactN
   )
 }
 
-function NcFormattedResult({ op, result, rawJson }: { op: string; result: unknown; rawJson: string }) {
+function NcFormattedResult({
+  op,
+  result,
+  rawJson,
+  onUseLastCursor,
+}: {
+  op: string
+  result: unknown
+  rawJson: string
+  onUseLastCursor?: (cursor: string) => void
+}) {
   const t = useT()
   const [showRaw, setShowRaw] = useState(false)
   const obj = asObj(result)
 
   const formatStatus = (raw: unknown): string => typeof raw === 'string' ? raw : JSON.stringify(raw)
   const statusPillClass = (s: string) =>
-    s === 'Success' || s === 'Paid' || s === 'Received' ? 'pillOk'
-      : s === 'Failed' || s === 'Cancelled' || s === 'Expired' ? 'pillBad'
-        : ''
+    s === 'Success' || s === 'Paid' ? 'pillOk'
+      : s === 'Received' ? 'pillWarn'
+        : s === 'Failed' || s === 'Cancelled' || s === 'Expired' ? 'pillBad'
+          : ''
 
   const renderPaymentResult = () => {
     const paymentHash = getString(obj, 'payment_hash')
@@ -3678,26 +3871,20 @@ function NcFormattedResult({ op, result, rawJson }: { op: string; result: unknow
   }
 
   const renderInvoiceResult = () => {
-    const invoiceAddr = getString(obj, 'invoice_address')
-    const status = obj.status != null ? formatStatus(obj.status) : null
-    const invoice = asObj(obj.invoice)
-    const amount = invoice.amount
-    const desc = getString(invoice, 'description')
-    const payeeHash = getString(invoice, 'payment_hash')
-    const currency = getString(invoice, 'currency') || (invoice.data ? getString(asObj(invoice.data), 'currency') : null)
+    const parsed = parseInvoiceItem(result)
 
     return (
       <>
-        {invoiceAddr && (
+        {parsed.invoiceAddress && (
           <NcResultKV
             label="Invoice Address"
             value={
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span className="ncKvMono" style={{ wordBreak: 'break-all', fontSize: 11 }}>{invoiceAddr}</span>
+                <span className="ncKvMono" style={{ wordBreak: 'break-all', fontSize: 11 }}>{parsed.invoiceAddress}</span>
                 <button
                   className="btn btnGhost"
                   style={{ fontSize: 10, padding: '2px 8px', flexShrink: 0 }}
-                  onClick={() => { void navigator.clipboard.writeText(invoiceAddr) }}
+                  onClick={() => { void copyToClipboard(parsed.invoiceAddress) }}
                 >
                   📋
                 </button>
@@ -3705,16 +3892,128 @@ function NcFormattedResult({ op, result, rawJson }: { op: string; result: unknow
             }
           />
         )}
-        {status && (
+        {parsed.status && (
           <NcResultKV
             label={t.statusLabel}
-            value={<span className={`pill ${statusPillClass(status)}`}>{status}</span>}
+            value={<span className={`pill ${invoiceStatusPillClass(parsed.status)}`}>{parsed.status}</span>}
           />
         )}
-        {payeeHash && <NcResultKV label="Payment Hash" value={payeeHash} mono />}
-        {amount != null && <NcResultKV label={t.amountLabel} value={formatAmountWithHex(amount)} />}
-        {currency && <NcResultKV label={t.currencyLabel} value={currency} />}
-        {desc && <NcResultKV label={t.descLabel} value={desc} />}
+        {parsed.paymentHash && <NcResultKV label="Payment Hash" value={parsed.paymentHash} mono />}
+        {parsed.amountDecimal != null && (
+          <NcResultKV label={t.amountLabel} value={formatInvoiceAmountDisplay(parsed)} mono />
+        )}
+        {parsed.currency && <NcResultKV label={t.currencyLabel} value={parsed.currency} />}
+        {parsed.timestampMs != null && (
+          <NcResultKV label={t.ncInvoiceCreatedAt} value={new Date(parsed.timestampMs).toLocaleString()} />
+        )}
+        {parsed.expirySeconds != null && (
+          <NcResultKV
+            label={t.ncInvoiceExpiry}
+            value={`${formatDurationSeconds(parsed.expirySeconds)}${parsed.expiresAtMs != null ? ` (${new Date(parsed.expiresAtMs).toLocaleString()})` : ''}`}
+          />
+        )}
+        {parsed.description && <NcResultKV label={t.descLabel} value={parsed.description} />}
+        {parsed.hashAlgorithm && <NcResultKV label={t.ncInvoiceHashAlgo} value={parsed.hashAlgorithm} mono />}
+        {parsed.payeePublicKey && <NcResultKV label={t.ncInvoicePayee} value={parsed.payeePublicKey} mono />}
+      </>
+    )
+  }
+
+  const renderListInvoicesResult = () => {
+    let page
+    try {
+      page = parseListInvoicesResult(result)
+    } catch {
+      return null
+    }
+    return (
+      <>
+        <NcResultKV label={t.statusLabel} value={t.ncListInvoicesCount(page.invoices.length)} />
+        <NcResultKV
+          label={t.invoicesLastCursor}
+          value={
+            page.lastCursor ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span className="ncKvMono" style={{ fontSize: 11 }}>{page.lastCursor}</span>
+                <button
+                  type="button"
+                  className="btn btnGhost"
+                  style={{ fontSize: 10, padding: '2px 8px' }}
+                  onClick={() => { void copyToClipboard(page.lastCursor!) }}
+                >
+                  {t.copy}
+                </button>
+                {onUseLastCursor ? (
+                  <button
+                    type="button"
+                    className="btn btnGhost"
+                    style={{ fontSize: 10, padding: '2px 8px' }}
+                    onClick={() => onUseLastCursor(page.lastCursor!)}
+                  >
+                    {t.ncUseLastCursor}
+                  </button>
+                ) : null}
+              </div>
+            ) : (
+              <span className="pill pillOk">{t.invoicesCursorDone}</span>
+            )
+          }
+        />
+        {page.invoices.length === 0 && page.lastCursor !== null ? (
+          <div className="ncWarn">{t.ncListInvoicesEmptyCursorHint}</div>
+        ) : null}
+        {page.invoices.length > 0 ? (
+          <div style={{ overflow: 'auto', border: '1px solid var(--line)', borderRadius: 10 }}>
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>payment_hash</th>
+                  <th>status</th>
+                  <th>amount</th>
+                  <th>currency</th>
+                  <th>created_at</th>
+                  <th>description</th>
+                  <th>invoice_address</th>
+                </tr>
+              </thead>
+              <tbody>
+                {page.invoices.map((inv, idx) => (
+                  <tr key={inv.paymentHash ?? `nc-inv-${idx}`}>
+                    <td className="monoSmall" title={inv.paymentHash ?? ''}>
+                      {inv.paymentHash ? shorten(inv.paymentHash, 12, 8) : '—'}
+                    </td>
+                    <td>
+                      <span className={`pill ${invoiceStatusPillClass(inv.status)}`}>{inv.status || '—'}</span>
+                    </td>
+                    <td className="monoSmall">{formatInvoiceAmountDisplay(inv)}</td>
+                    <td className="monoSmall">{inv.currency ?? '—'}</td>
+                    <td className="monoSmall">
+                      {inv.timestampMs != null ? new Date(inv.timestampMs).toLocaleString() : '—'}
+                    </td>
+                    <td style={{ maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={inv.description ?? ''}>
+                      {inv.description ?? '—'}
+                    </td>
+                    <td className="monoSmall">
+                      {inv.invoiceAddress ? (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span>{shorten(inv.invoiceAddress, 10, 8)}</span>
+                          <button
+                            type="button"
+                            className="btn btnGhost"
+                            style={{ padding: '2px 6px', fontSize: 10 }}
+                            onClick={() => { void copyToClipboard(inv.invoiceAddress) }}
+                          >
+                            {t.copy}
+                          </button>
+                        </div>
+                      ) : '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
       </>
     )
   }
@@ -3740,6 +4039,9 @@ function NcFormattedResult({ op, result, rawJson }: { op: string; result: unknow
     case 'new_invoice':
     case 'get_invoice':
       formatted = renderInvoiceResult()
+      break
+    case 'list_invoices':
+      formatted = renderListInvoicesResult()
       break
     case 'open_channel':
       formatted = renderOpenChannelResult()
