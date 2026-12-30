@@ -23,6 +23,8 @@
   - Pending TLCs 视图：按 channel 分组展示 pending_tlcs，包含方向、状态、金额、过期时间、转发信息等，并支持直接复制 Payment Hash
   - graph_nodes：统计节点数量、last_cursor、示例节点数据
   - graph_channels：统计通道数量、last_cursor、示例通道数据
+  - list_payments：按状态筛选与游标分页展示支付记录
+  - list_invoices：按 `payment_hash` 升序分页展示本地签发的 Invoice（含无活跃 TLC 的 Hold Invoice）；支持多选 `statuses`（含 `Open + Received` 挂起恢复预设）、`created_at_start` / `created_at_end`、`limit`（1–500）、`tenant_id`、`last_cursor` 游标续扫（含空页继续扫描与自动查找下一批匹配），以及行展开查看完整属性与原始 JSON
 - Payment Hash 视图：
   - 输入 Payment Hash 后，自动对所有节点的 list_channels.pending_tlcs 进行扫描
   - 使用并发（默认 10）逐节点拉取 channels，展示扫描进度条
@@ -50,8 +52,8 @@
   - 选择一个节点后，可手动输入任意 Fiber JSON-RPC 方法名与 JSON 形式的 params，通过统一代理直接发起调用
   - **快捷调用**：提供常用方法的一键模板填充，包括：
     - `send_payment`（按 invoice 支付）、`send_payment (keysend)`（按目标公钥 + 金额 keysend 支付）
-    - `new_invoice`、`parse_invoice`（解析编码后的 invoice 字符串）
-    - `get_payment`、`open_channel`、`shutdown_channel`
+    - `new_invoice`、`parse_invoice`（解析编码后的 invoice 字符串）、`list_invoices`、`list_invoices (pending)`
+    - `get_payment`、`list_payments`、`open_channel`、`shutdown_channel`
   - 点击快捷按钮会填充对应 Method 与 Params 模板，用户可在 Params 中补全或修改字段后点击「调用」
   - RPC 响应区域对长 JSON 做高度与横向溢出控制：在卡片内滚动、长行自动换行，避免撑破页面
 - 网络拓扑视图：
@@ -69,7 +71,7 @@
   - 交易明细的输入/输出单元格显示可复制的锁脚本地址（testnet / mainnet）。节点当前默认出资地址不等于历史出资或结算收款地址；后续结算交易哈希、已清理通道或不可达节点可能找不到关联
   - 请求经同一 `/api/rpc` 代理发往 **CKB JSON-RPC** 端点（与 Fiber 节点 URL 无关）
 - Node Control（节点控制台）：
-  - 需在左侧选中一个监控节点；提供分标签页的快捷表单，覆盖常见操作：`connect_peer`、`open_channel`、`new_invoice`、`send_payment`、`get_payment`、`get_invoice`、`shutdown_channel` 等（底层仍为 Fiber JSON-RPC）
+  - 需在左侧选中一个监控节点；提供分标签页的快捷表单，覆盖常见操作：`connect_peer`、`open_channel`、`new_invoice`、`send_payment`、`get_payment`、`get_invoice`、`list_invoices`、`shutdown_channel` 等（底层仍为 Fiber JSON-RPC）；`list_invoices` 结果支持一键将 `last_cursor` 填回 `after` 继续翻页
 - 自动刷新与手动刷新：
   - 当前选中节点详情每 15 秒自动刷新
   - 顶部工具栏提供「刷新当前节点」按钮，随时强制拉取最新详情
@@ -100,10 +102,12 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 │  ├─ App.css         # 页面样式
 │  ├─ index.css       # 全局样式与变量
 │  ├─ components/
+│  │  ├─ InvoicesCard.tsx      # 单节点 Invoices (list_invoices) 分页与筛选卡片
 │  │  ├─ PaymentFlows.tsx      # TLC 监控的 Payment Hash 收付对照视图
 │  │  ├─ NetworkTopology.tsx   # 网络拓扑（D3 + graph_*）
 │  │  └─ NetworkTopology.css
 │  ├─ lib/
+│  │  ├─ invoices.ts       # list_invoices 参数构建、解析与跨空页游标扫描
 │  │  ├─ monitorScan.ts    # CLI 和网页共用的概览、扫描与并发控制
 │  │  ├─ tlcInspection.ts  # 一键巡检的覆盖检查和逐节点判定
 │  │  ├─ rpc.ts       # 前端调用 /api/rpc 的封装
@@ -213,6 +217,7 @@ gh run download "$RUN_ID" --name fiber-tlc-history-1 --dir history.local
 ./fiber-monitor tlc --node relay=http://127.0.0.1:8227 --filter risk --pretty
 ./fiber-monitor payment "$HASH" --node relay=http://127.0.0.1:8227
 ./fiber-monitor force-close --node relay=http://127.0.0.1:8227 --onchain all
+./fiber-monitor invoices --node relay=http://127.0.0.1:8227 --status Open,Received --all --pretty
 ```
 
 ### 节点与认证

@@ -35,7 +35,7 @@ Keep instructions concise and follow existing code patterns.
     - View modes: Dashboard、Payment Hash、Channel Outpoint 扫描、TLC 监控、RPC 调试、Commitment Lock（CKB 链上追踪）、Node Control、网络拓扑（Topology）等
     - Dashboard:
       - Overview table (multi-node summary)
-      - Selected node details (node_info, peers, channels, graph_nodes, graph_channels, Pending TLCs)
+      - Selected node details (node_info, peers, channels, graph_nodes, graph_channels, Pending TLCs, `list_payments`, and `src/components/InvoicesCard.tsx` for `list_invoices`)
     - Payment Hash view:
       - Cross-node scan of `list_channels.pending_tlcs` by Payment Hash
       - Concurrency-limited scanning with progress bar
@@ -51,7 +51,7 @@ Keep instructions concise and follow existing code patterns.
     - Commitment Lock (`CommitmentTraceView` in `App.tsx`, logic in `src/lib/ckb.ts`):
       - CKB JSON-RPC via same `/api/rpc` proxy (`url` points to CKB); tx fetch, lock/witness parse, `getLnTxTrace`-style step list
     - Node Control:
-      - Tabbed shortcuts for common Fiber RPCs on the selected node (`connect_peer`, `open_channel`, `new_invoice`, `send_payment`, etc.)
+      - Tabbed shortcuts for common Fiber RPCs on the selected node (`connect_peer`, `open_channel`, `new_invoice`, `send_payment`, `get_payment`, `get_invoice`, `list_invoices`, `shutdown_channel`, etc.)
     - Network topology (`src/components/NetworkTopology.tsx`):
       - Paginated `graph_nodes` / `graph_channels` from the selected sidebar node, D3 force layout
       - Click node → node detail panel; click edge → channel detail panel (lists `underlying` channels when the edge is merged)
@@ -60,6 +60,7 @@ Keep instructions concise and follow existing code patterns.
     - `useInterval` hook
     - Derived views using `useMemo` (overviewRows, pendingTlcRows, etc.)
 
+- `src/lib/invoices.ts` shares `list_invoices` parameter validation/encoding (`statuses`, `created_at_start`, `created_at_end`, `limit`, `after`, `tenant_id`), `CkbInvoice`/`Attribute` parsing, and empty-page-aware cursor scanning between `InvoicesCard`, Node Control, and the CLI (`./fiber-monitor invoices`).
 - `src/lib/monitorScan.ts` shares the node summary, TLC scan and concurrency helper between the UI and CLI.
 - `cli/` contains the read-only agent commands. For a risk scan use `./fiber-monitor tlc --config nodes.local --filter risk`. For one payment use `./fiber-monitor payment "$HASH" --config nodes.local`. Read `upstreamChannel` and `downstreamChannel` on each route. Check `status`, `nodeErrors`, `peerErrors` and `onchain.issues` before interpreting results. CLI token values come from the environment. Keep them out of arguments, reports and logs.
 

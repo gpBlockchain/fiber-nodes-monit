@@ -949,3 +949,92 @@
   display: grid;
   gap: 4px;
 }
+
+.invFilterBar {
+  display: grid;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(8, 10, 18, 0.34);
+}
+
+.invChipRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.invChip {
+  appearance: none;
+  border: 1px solid var(--line);
+  background: rgba(10, 12, 20, 0.55);
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.invChip:hover:not(:disabled) {
+  border-color: rgba(138, 125, 255, 0.45);
+  color: var(--ink);
+}
+
+.invChip:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.invChipActive {
+  border-color: rgba(124, 255, 214, 0.48);
+  background: rgba(124, 255, 214, 0.10);
+  color: rgba(174, 255, 235, 0.96);
+}
+
+.invChipDivider {
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+  margin: 0 2px;
+}
+
+.invAdvancedGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+  align-items: end;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(200, 220, 255, 0.12);
+}
+
+.invAdvancedActions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.invEmptyCursorBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255, 209, 102, 0.22);
+  background: rgba(255, 209, 102, 0.06);
+}
+
+.invFooter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  background: rgba(8, 10, 18, 0.36);
+  font-size: 11px;
+}

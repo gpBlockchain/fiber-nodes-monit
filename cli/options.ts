@@ -1,9 +1,19 @@
 import { readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
+import {
+  DEFAULT_INVOICES_LIMIT,
+  INVOICE_STATUSES,
+  MAX_INVOICES_LIMIT,
+  RECOVERY_INVOICES_LIMIT,
+  isInvoiceStatus,
+  parsePositiveLimit,
+  parseTimeInputToMs,
+  type InvoiceStatus,
+} from '../src/lib/invoices'
 import { DEFAULT_SAFETY_WINDOW_MINUTES, paymentFilters } from '../src/lib/tlcMonitor'
 import type { MonitoredNode } from '../src/lib/storage'
 
-export const usage = `fiber-monitor [check | tlc | payment HASH | force-close | overview] [options]
+export const usage = `fiber-monitor [check | tlc | payment HASH | force-close | overview | invoices] [options]
 fiber-monitor history FILE_OR_DIR [--hash HASH] [--pretty]
 
 Read-only Fiber monitoring. Run from the repository after npm ci.
@@ -13,6 +23,7 @@ Read-only Fiber monitoring. Run from the repository after npm ci.
   payment HASH        Check both channels and TLCs for an exact 32-byte hash.
   force-close         Force-closed channels, including channels without TLCs
   overview            Node availability, chain, peers, channels and latency
+  invoices            List locally issued invoices via list_invoices
   history             Read encrypted inspection archives offline using
                       FIBER_HISTORY_KEY or ~/.config/fiber-monitor/history.key
 
@@ -36,10 +47,22 @@ Scan options:
                       check also accepts FIBER_CKB_RPC_URL.
   --window-minutes N  Safety window (default ${DEFAULT_SAFETY_WINDOW_MINUTES})
   --timeout-ms N      Per RPC timeout (default 10000)
-  --summary           Omit payment, force-close and individual finding details
+  --summary           Omit payment, force-close, invoice and individual finding details
   --evidence          Include payment routes and force closes in a check report
   --fail-on LEVEL     check: warning (review-only reports exit 0)
                       Other scans: risk, danger or attention (before --filter)
+
+Invoice options (invoices command only):
+  --status LIST       Filter statuses (${INVOICE_STATUSES.join(', ')}). Repeatable or comma-separated.
+  --created-at-start  Inclusive lower bound (Unix ms, 0x hex ms, or ISO timestamp)
+  --created-at-end    Inclusive upper bound (Unix ms, 0x hex ms, or ISO timestamp)
+  --limit N           Matches per page, 1-${MAX_INVOICES_LIMIT} or 0x hex (default ${DEFAULT_INVOICES_LIMIT}, or ${RECOVERY_INVOICES_LIMIT} with --all)
+  --after HASH        Resume strictly after this 32-byte payment hash (single node)
+  --tenant-id ID      Hosted LSP tenant namespace to query
+  --all               Follow last_cursor until null, including across empty pages
+  --max-pages N       Maximum RPC pages per node with --all (default 100)
+
+Output:
   --json              Compact JSON (default)
   --pretty            Indent JSON
   -h, --help          Show this help
@@ -50,6 +73,7 @@ Examples:
   ./fiber-monitor check --config nodes.local --pretty
   ./fiber-monitor tlc --node relay=http://127.0.0.1:8227 --filter risk
   ./fiber-monitor payment "$HASH" --config nodes.local --pretty
+  ./fiber-monitor invoices --node relay=http://127.0.0.1:8227 --status Open,Received --all --pretty
   ./fiber-monitor overview --config -
 `
 
@@ -165,6 +189,14 @@ function parse(argv: string[]) {
         'window-minutes': { type: 'string' },
         'timeout-ms': { type: 'string' },
         'fail-on': { type: 'string' },
+        status: { type: 'string', multiple: true },
+        'created-at-start': { type: 'string' },
+        'created-at-end': { type: 'string' },
+        limit: { type: 'string' },
+        after: { type: 'string' },
+        'tenant-id': { type: 'string' },
+        all: { type: 'boolean' },
+        'max-pages': { type: 'string' },
         summary: { type: 'boolean' },
         evidence: { type: 'boolean' },
         pretty: { type: 'boolean' },
@@ -176,18 +208,62 @@ function parse(argv: string[]) {
   }
 }
 
+function parseInvoiceStatuses(rawValues: string[] | undefined): InvoiceStatus[] | undefined {
+  if (!rawValues) return undefined
+  const seen = new Set<InvoiceStatus>()
+  for (const item of rawValues) {
+    const parts = item.split(',').map((s) => s.trim())
+    if (parts.length === 0 || parts.some((p) => !p)) {
+      throw new UsageError(`--status must be one or more of ${INVOICE_STATUSES.join(', ')}`)
+    }
+    for (const part of parts) {
+      if (!isInvoiceStatus(part)) {
+        throw new UsageError(`--status must be one or more of ${INVOICE_STATUSES.join(', ')}`)
+      }
+      seen.add(part)
+    }
+  }
+  if (seen.size === 0) {
+    throw new UsageError(`--status must be one or more of ${INVOICE_STATUSES.join(', ')}`)
+  }
+  return INVOICE_STATUSES.filter((s) => seen.has(s))
+}
+
+function parseInvoiceTimestamp(raw: string | undefined, option: string): bigint | undefined {
+  if (raw === undefined) return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) throw new UsageError(`--${option} requires a non-empty timestamp`)
+  try {
+    const parsed = parseTimeInputToMs(trimmed)
+    if (parsed === null) throw new UsageError(`--${option} requires a non-empty timestamp`)
+    return parsed
+  } catch {
+    throw new UsageError(`Invalid --${option} timestamp`)
+  }
+}
+
 export function parseOptions(argv: string[]) {
   const { values, positionals } = parse(argv)
   if (values.help) return null
   const command = positionals[0] ?? 'tlc'
-  if (command !== 'check' && command !== 'tlc' && command !== 'overview' && command !== 'payment' && command !== 'force-close') {
-    throw new UsageError('Unknown command. Choose check, tlc, payment, force-close or overview')
+  if (command !== 'check' && command !== 'tlc' && command !== 'overview' && command !== 'payment' && command !== 'force-close' && command !== 'invoices') {
+    throw new UsageError('Unknown command. Choose check, tlc, payment, force-close, overview or invoices')
   }
   if (positionals.length > (command === 'payment' ? 2 : 1)) throw new UsageError('Unexpected positional argument. See --help.')
   if (command === 'payment' && (!positionals[1] || values.hash !== undefined)) throw new UsageError('Expected payment HASH')
   if (command !== 'tlc' && (values.hash !== undefined || values.filter !== undefined)) throw new UsageError('--filter and --hash require tlc')
+  const invoiceOnlySet = [
+    values.status, values['created-at-start'], values['created-at-end'],
+    values.limit, values.after, values['tenant-id'], values.all, values['max-pages'],
+  ].some((v) => v !== undefined)
+  if (command !== 'invoices' && invoiceOnlySet) {
+    throw new UsageError('Invoice options require the invoices command')
+  }
   if (command === 'overview' && [values.onchain, values['ckb-rpc'], values['window-minutes'], values['fail-on'], values.summary].some(v => v !== undefined)) {
     throw new UsageError('overview accepts node sources, --timeout-ms and output formatting only')
+  }
+  if (command === 'invoices' && [values.onchain, values['ckb-rpc'], values['window-minutes'], values['fail-on'], values.evidence].some(v => v !== undefined)) {
+    throw new UsageError('invoices does not accept TLC or on-chain options')
   }
   const hash = (positionals[1] ?? values.hash)?.toLowerCase()
   if (hash !== undefined && !/^0x[0-9a-f]{64}$/.test(hash)) throw new UsageError('Expected a 0x-prefixed 32-byte payment hash')
@@ -203,7 +279,50 @@ export function parseOptions(argv: string[]) {
   const windowMinutes = positive(values['window-minutes'] ?? String(DEFAULT_SAFETY_WINDOW_MINUTES), 'window-minutes', Math.floor(Number.MAX_SAFE_INTEGER / 60000))
   const timeoutMs = positive(values['timeout-ms'] ?? '10000', 'timeout-ms', 2_147_483_647)
   const nodes = readNodes(values.config, values.node)
-  return { command, hash, filter, onchain, ckbRpc, failOn, windowMinutes, timeoutMs, nodes, summary: values.summary, evidence: values.evidence, pretty: values.pretty }
+
+  const invoiceStatuses = parseInvoiceStatuses(values.status)
+  const invoiceCreatedAtStartMs = parseInvoiceTimestamp(values['created-at-start'], 'created-at-start')
+  const invoiceCreatedAtEndMs = parseInvoiceTimestamp(values['created-at-end'], 'created-at-end')
+  if (
+    invoiceCreatedAtStartMs !== undefined &&
+    invoiceCreatedAtEndMs !== undefined &&
+    invoiceCreatedAtStartMs > invoiceCreatedAtEndMs
+  ) {
+    throw new UsageError('--created-at-start must not exceed --created-at-end')
+  }
+  const invoiceAll = Boolean(values.all)
+  if (values['max-pages'] !== undefined && !invoiceAll) {
+    throw new UsageError('--max-pages requires --all')
+  }
+  const invoiceMaxPages = positive(values['max-pages'] ?? '100', 'max-pages', 10_000)
+  let invoiceLimit = invoiceAll ? RECOVERY_INVOICES_LIMIT : DEFAULT_INVOICES_LIMIT
+  if (values.limit !== undefined) {
+    try {
+      invoiceLimit = parsePositiveLimit(values.limit)
+    } catch {
+      throw new UsageError(`--limit must be an integer or 0x hex between 1 and ${MAX_INVOICES_LIMIT}`)
+    }
+  }
+  const invoiceAfter = values.after?.trim().toLowerCase()
+  if (invoiceAfter !== undefined) {
+    if (!/^0x[0-9a-f]{64}$/.test(invoiceAfter)) {
+      throw new UsageError('--after expects a 0x-prefixed 32-byte payment hash')
+    }
+    if (nodes.length > 1) {
+      throw new UsageError('--after can only be used with a single node')
+    }
+  }
+  const invoiceTenantId = values['tenant-id']?.trim()
+  if (values['tenant-id'] !== undefined && !invoiceTenantId) {
+    throw new UsageError('--tenant-id must not be empty')
+  }
+
+  return {
+    command, hash, filter, onchain, ckbRpc, failOn, windowMinutes, timeoutMs, nodes,
+    summary: values.summary, evidence: values.evidence, pretty: values.pretty,
+    invoiceStatuses, invoiceCreatedAtStartMs, invoiceCreatedAtEndMs,
+    invoiceLimit, invoiceAfter, invoiceTenantId, invoiceAll, invoiceMaxPages,
+  }
 }
 
 export type Options = NonNullable<ReturnType<typeof parseOptions>>

@@ -33,7 +33,7 @@
 - 顶部导航：Dashboard、Payment Hash、Channel Outpoint、**TLC 监控**、RPC 调试、**Commitment Lock**（链上 commitment）、**Node Control**、网络拓扑（Topology）等视图切换
 - Dashboard：
   - 概览（Overview）表格
-  - 选中节点详情（Node Details）
+  - 选中节点详情（Node Details，含 `Payments (list_payments)` 与 `src/components/InvoicesCard.tsx` 提供的 `Invoices (list_invoices)`）
 - Payment Hash 视图：跨节点扫描 `list_channels.pending_tlcs`
 - Channel Outpoint 视图：跨节点扫描 `list_channels`，按 `channel_outpoint` 匹配（可部分匹配）
 - TLC 监控：模块级组件 `TlcMonitorView`（默认支付视图 `src/components/PaymentFlows.tsx`，明细行组件 `TlcMonitorTlcRow`、`ForceCloseMonitorRow`），跨节点扫描未结 TLC 与强制关闭 channel；数据模型与判定在 `src/lib/tlcMonitor.ts`，链上追踪在 `src/lib/ckb.ts` 的 `traceCommitmentSettlement`
@@ -98,6 +98,12 @@
 - 节点详情与通道详情互斥；切换 CKB/UDT 筛选时会清空通道选中状态
 
 样式见 `NetworkTopology.css`（含 `.topoChannelBlock` 等）。
+
+### src/lib/invoices.ts 与 src/components/InvoicesCard.tsx
+
+- `src/lib/invoices.ts` 封装 Fiber `list_invoices` RPC 的参数构造（`buildListInvoicesParams`：十六进制 `u64`/`u128` 编码、状态去重且禁止空数组、时间区间校验、`limit` 1–500 校验、32 字节 `after` 校验与可选 `tenant_id`）、`GetInvoiceResult` / `CkbInvoice` / `Attribute` 解析（使用 `BigInt` 保留 `u128` 金额精度）以及遵循规范的跨空页游标续扫（`scanInvoices`：即使过滤导致某页返回空数组，只要 `last_cursor` 非空仍沿用相同筛选继续传 `after` 直至 `last_cursor` 为 `null`）。
+- `src/components/InvoicesCard.tsx` 在 Dashboard 单节点详情中展示 `Invoices (list_invoices)` 卡片，支持状态多选与 `Open + Received` 挂起预设、高级筛选（创建时间起止与 `tenant_id`）、行展开查看全部属性、空页续扫与自动查找下一批匹配。
+- `src/App.tsx` 的 RPC 调试预设、Node Control（`list_invoices` 表单与结果页一键回填 `last_cursor`）以及只读 CLI `./fiber-monitor invoices` 均复用 `src/lib/invoices.ts`。
 
 ### src/lib/format.ts
 
