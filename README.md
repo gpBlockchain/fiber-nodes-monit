@@ -182,13 +182,15 @@ fiber-nodes-monit/   （npm package 名：fiber-nodes-monits）
 
 最后一个中转节点已确认移除入站 TLC，且所引用的出站 TLC 查询为空时，巡检会继续核对末端通道。若通道就绪、链上 funding 存活、出站锁定金额全部可核对，且没有后续受监控的节点，保留上述蓝色提示。展开凭据仍可见空查询的 TLC 编号。该路径只计入退款提示，不重复计入空查询摘要。
 
+**下游后来强关并完成结算**时，巡检会核对上游退款凭据、出站 TLC 移除前后的历史余额和最终结算。只有锁定完整释放、双方余额未变、链上双方各自领回相符的余额且没有 HTLC 付款证据时，才计入 `counts.upstreamRefundSettledPayments`，仅作提示。链下收付结果仍未知。缺少历史、结算未完成或余额不符时仍保留警告。
+
 运行 `./fiber-monitor check --evidence` 可查看各跳的 `verdict` 和凭据。`counts.upstreamRefundRemovedPayments` 统计这类提示，另有 `counts.endsRefundedPayments`、`counts.offchainCompletedPayments` 和 `counts.emptyTlcPayments`。网页和 Discord 每类按 Payment Hash 去重，同一笔支付的其他风险仍单独上报。
 
 读取不完整、配置错误、执行或归档失败会单独报告巡检异常，提醒用户 `802020984097734656` 并使工作流失败。投递失败也会使工作流失败。
 
 Discord 优先展示紧急支付，按完整 Payment Hash 展开告警和待核实项。每笔分别列出链路、通道状态、金额、TLC 编号、各端链下状态、到期时间、链上结果和可用的交易链接。时间采用北京时间。通道异常单列，未见关联 TLC 时会明确说明。长消息自动分条，只有首条可提醒指定用户。
 
-转发引用的 TLC 已查空时，工作流用 GitHub Actions 的只读权限查找此前的加密归档。能核实的历史状态、金额和到期时间标为“历史”。匹配不到时保留未知，不根据首尾退款推断中间是否付款。补查只用于通知，网页和 CI 的风险等级仍由本次快照决定。
+转发引用的 TLC 已查空时，工作流用 GitHub Actions 的只读权限查找此前的加密归档。能核实的历史状态、金额和到期时间标为“历史”。匹配不到时保留未知，不根据首尾退款推断中间是否付款。查空后的历史状态补充只用于通知，与强关结算时的余额核对分开处理。
 
 ### 查询加密巡检历史
 
@@ -203,6 +205,18 @@ gh run download "$RUN_ID" --name fiber-tlc-history-1 --dir history.local
 ```
 
 重跑时把制品名末尾的 `1` 改为对应的尝试次数。查询离线运行，优先读取 `FIBER_HISTORY_KEY`，其次读取 `~/.config/fiber-monitor/history.key`。解密输出包含支付和通道信息，请勿公开。某次快照的 `found=false` 仅表示当时没有看到该笔记录。
+
+### 用同一份余额记录复查强关
+
+CI 自动从加密归档恢复最近 30 天的余额样本。网页会积累本页完整巡检的样本，刷新页面后清除。需要核对打开页面前发生的移除时，可在「TLC 监控 → 判定规则 → 导入历史余额」选择下面导出的 `balances.json`。只导入可信记录，文件含通道和支付信息，请在本地保管。CLI 使用同一文件，节点名称需与原巡检一致。
+
+```bash
+umask 077
+./fiber-monitor history history.local --balances > history.local/balances.json
+FIBER_BALANCE_CACHE=history.local/balances.json ./fiber-monitor check --evidence --pretty
+```
+
+早期报告未携带历史余额时，将出站 TLC 从 `Committed` 到 `RemoveAckConfirmed` 前后的两轮加密归档放进同一目录再导出。未提供可用样本时，单凭通道已结算无法确认这笔转发没有损失。
 
 巡检仅覆盖本次能读取的记录。4 小时的间隔长于默认 160 分钟安全窗口，短时 TLC 可能在两次巡检之间完成或过期。
 
@@ -285,6 +299,7 @@ Agent 先读 `status` 判断本次数据是否完整，再读 `verdict` 和 `nod
 | `endsRefunded` | 两端已退款，中间 TLC 已移除。上游与末端均已链上超时退款，中间通道双方确认移除且该方向锁定余额为零或可由其他支付完全解释。该项正常，历史收付结果未知 |
 | `upstreamRefundRemoved` / `downstreamRemoved` | 上游已退款，下游链下已移除。首个中转节点保留上游链上退款凭据，后续中转节点通过 `refundOrigin` 引用该交易。链下各跳的 `onchain.outcome` 保留 `unknown` |
 | `offchainCompleted` | 链下处理完成。两侧 TLC 已确认移除，两条通道均为 `ChannelReady`、Funding 存活且双向锁定余额均为零。该项正常，历史收付结果未知 |
+| `upstreamRefundSettled` | 上游已退款，下游 TLC 链下已移除，强关结算与移除前后余额一致。提示级，`settledBalance` 保存两次采样时间、余额和本方领取交易，单笔收付保留 `unknown` |
 | `nextHopRefund` | 上游和下一跳均有退款凭据，但中间通道余额或其他转发证据不足，仍待核实 |
 | `cooperativeClosed` | 已处理完成。唯一配对的两侧 TLC 均为 `RemoveAckConfirmed`，两条通道的收发 TLC 锁定余额均为零，且 Fiber 和本次链上查询均确认协商关闭。该项不进入待核实列表 |
 | `unverified` / `unmatched` / `outboundRemoved` | 缺少收付凭据、无法唯一配对或出站已移除而入站未结 |

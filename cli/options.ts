@@ -14,7 +14,7 @@ import { DEFAULT_SAFETY_WINDOW_MINUTES, paymentFilters } from '../src/lib/tlcMon
 import type { MonitoredNode } from '../src/lib/storage'
 
 export const usage = `fiber-monitor [check | tlc | payment HASH | force-close | overview | invoices] [options]
-fiber-monitor history FILE_OR_DIR [--hash HASH] [--pretty]
+fiber-monitor history FILE_OR_DIR [--hash HASH | --balances] [--pretty]
 
 Read-only Fiber monitoring. Run from the repository after npm ci.
   check               Full TLC safety check. Per-node verdicts and findings.
@@ -26,6 +26,8 @@ Read-only Fiber monitoring. Run from the repository after npm ci.
   invoices            List locally issued invoices via list_invoices
   history             Read encrypted inspection archives offline using
                       FIBER_HISTORY_KEY or ~/.config/fiber-monitor/history.key
+  --balances          Export private balance samples for the web UI or CLI.
+                      Set FIBER_BALANCE_CACHE to the exported JSON file path.
 
 Choose one source:
   --node [NAME=]URL   Fiber HTTP(S) endpoint. Repeat for multiple nodes.

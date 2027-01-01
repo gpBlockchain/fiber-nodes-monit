@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { gzipSync, gunzipSync } from 'node:zlib'
+import { balanceHistoryFromReports } from '../src/lib/tlcBalances.ts'
 import type { run } from './report'
 import type { InspectionVerdict } from '../src/lib/tlcInspection'
 
@@ -45,10 +46,10 @@ export function openReport(file: Buffer, key: string) {
 
 export async function readHistory(args: string[]) {
   const { positionals, values } = parseArgs({
-    args, allowPositionals: true, options: { hash: { type: 'string' }, pretty: { type: 'boolean' } },
+    args, allowPositionals: true, options: { hash: { type: 'string' }, balances: { type: 'boolean' }, pretty: { type: 'boolean' } },
   })
   const hash = values.hash?.toLowerCase()
-  if (positionals.length !== 1 || (hash !== undefined && !/^0x[a-f\d]{64}$/.test(hash))) throw new Error('Invalid history query')
+  if (positionals.length !== 1 || (hash !== undefined && (values.balances || !/^0x[a-f\d]{64}$/.test(hash)))) throw new Error('Invalid history query')
   const path = positionals[0]
   const key = process.env.FIBER_HISTORY_KEY || await readFile(join(homedir(), '.config/fiber-monitor/history.key'), 'utf8')
   const files = (await stat(path)).isDirectory()
@@ -56,8 +57,13 @@ export async function readHistory(args: string[]) {
     : [path]
   if (!files.length) throw new Error('No history files')
   const snapshots = []
+  const reports: Report[] = []
   for (const file of files) {
     const report = openReport(await readFile(file), key)
+    if (values.balances) {
+      reports.push(report)
+      continue
+    }
     if (!hash) {
       snapshots.push(report)
       continue
@@ -67,6 +73,10 @@ export async function readHistory(args: string[]) {
       .filter(f => f.paymentHash?.toLowerCase() === hash).map(f => ({ node: n.node, ...f })))
     const forceCloses = report.forceCloses?.filter(c => c.paymentHashes.includes(hash))
     snapshots.push({ scannedAtMs: report.scannedAtMs, status: report.status, found: !!payment, payment, findings, forceCloses })
+  }
+  if (values.balances) return {
+    pretty: values.pretty,
+    output: { schemaVersion: 1, command: 'history', balanceHistory: balanceHistoryFromReports(reports) },
   }
   snapshots.sort((a, b) => a.scannedAtMs - b.scannedAtMs)
   return { pretty: values.pretty, output: { schemaVersion: 1, command: 'history', paymentHash: hash, snapshots } }

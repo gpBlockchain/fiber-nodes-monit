@@ -18,6 +18,7 @@ export function inspectionNotes(counts: TlcInspection['counts'], labels: Transla
     note(counts.emptyTlcPayments, labels.emptyTlc),
   ].filter(Boolean)
   const monitoring = [
+    note(counts.upstreamRefundSettledPayments, labels.upstreamRefundSettled),
     note(counts.upstreamRefundRemovedPayments, labels.upstreamRefundRemoved),
     note(counts.peerFundedInboundDisconnects, labels.peerFundedInboundDisconnects),
     note(counts.distantInboundDisconnects, labels.distantInboundDisconnects),

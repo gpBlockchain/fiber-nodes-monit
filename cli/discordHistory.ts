@@ -65,7 +65,50 @@ export function historyLookup(report: CheckReport) {
   }
 }
 
-type Artifact = { id: number; name: string; expired: boolean; size_in_bytes: number; workflow_run?: { id: number; head_branch: string } }
+type Artifact = {
+  id: number
+  name: string
+  created_at: string
+  expired: boolean
+  size_in_bytes: number
+  workflow_run?: { id: number; head_branch: string; repository_id?: number; head_repository_id?: number }
+}
+
+export type ArchivedRun = { id: number; runId: number; attempt: string; createdAtMs: number }
+
+export function archiveClient(dir: string, repo: string, key: string) {
+  const api = (path: string) => execFileSync('gh', ['api', 'repos/' + repo + '/actions' + path], {
+    timeout: 12_000, maxBuffer: 8_000_000, stdio: ['ignore', 'pipe', 'ignore'],
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, GH_TOKEN: process.env.GH_TOKEN },
+  })
+  return {
+    api,
+    list(page: number) {
+      const { artifacts } = JSON.parse(api('/artifacts?per_page=100&page=' + page).toString()) as { artifacts: Artifact[] }
+      const items: ArchivedRun[] = []
+      for (const item of artifacts) {
+        const run = item.workflow_run
+        const attempt = /^fiber-tlc-history-(\d+)$/.exec(item.name)?.[1]
+        if (!attempt || item.expired || item.size_in_bytes > 8_000_000 || run?.head_branch !== 'main' ||
+            run.repository_id !== run.head_repository_id || !Number.isSafeInteger(item.id) || !Number.isSafeInteger(run.id)) continue
+        items.push({ id: item.id, runId: run.id, attempt, createdAtMs: Date.parse(item.created_at) })
+      }
+      return { items, hasMore: artifacts.length === 100 }
+    },
+    read(item: ArchivedRun) {
+      const zip = join(dir, 'fiber-history.zip')
+      try {
+        writeFileSync(zip, api('/artifacts/' + item.id + '/zip'), { mode: 0o600 })
+        const file = execFileSync('unzip', ['-p', zip, 'fiber-check-' + item.runId + '-' + item.attempt + '.enc'], {
+          timeout: 3000, maxBuffer: 8_000_000, stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: process.env.PATH },
+        })
+        return openReport(file, key)
+      } finally {
+        rmSync(zip, { force: true })
+      }
+    },
+  }
+}
 
 function statusIdentity(report: CheckReport, node: string, f: InspectionFinding) {
   if (f.level !== 'warning' || !validHash(f.channelId)) return null
@@ -147,45 +190,32 @@ export function enrichFromArchives(report: CheckReport, dir: string, repo: strin
   if (!lookup.pending.size && !hasStatus) return
   const total = lookup.pending.size
   const deadline = Date.now() + 75_000
-  const api = (path: string) => execFileSync('gh', ['api', 'repos/' + repo + '/actions' + path], {
-    timeout: 12_000, maxBuffer: 8_000_000, stdio: ['ignore', 'pipe', 'ignore'],
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, GH_TOKEN: process.env.GH_TOKEN },
-  })
+  const client = archiveClient(dir, repo, key)
   let baseline: Run | undefined
   if (hasStatus) {
     try {
-      baseline = lastDeliveredRun(api, process.env)
+      baseline = lastDeliveredRun(client.api, process.env)
     } catch {
       console.log('无法确认上轮通知是否送达，本轮保留提醒。')
     }
   }
-  const zip = join(dir, 'fiber-history.zip')
   for (let page = 1; page <= 2 && (lookup.pending.size || baseline) && Date.now() < deadline; page++) {
-    const { artifacts } = JSON.parse(api('/artifacts?per_page=100&page=' + page).toString()) as { artifacts: Artifact[] }
-    for (const item of artifacts) {
+    const { items, hasMore } = client.list(page)
+    for (const item of items) {
       if ((!lookup.pending.size && !baseline) || Date.now() >= deadline) break
-      const run = item.workflow_run
-      const attempt = /^fiber-tlc-history-(\d+)$/.exec(item.name)?.[1]
-      if (!attempt || item.expired || item.size_in_bytes > 8_000_000 || run?.head_branch !== 'main' ||
-          !Number.isSafeInteger(item.id) || !Number.isSafeInteger(run.id)) continue
-      const compare = baseline?.id === run.id && String(baseline.run_attempt) === attempt
-      if (!compare && (!lookup.pending.size || String(run.id) === process.env.GITHUB_RUN_ID)) continue
+      const compare = baseline?.id === item.runId && String(baseline.run_attempt) === item.attempt
+      if (!compare && (!lookup.pending.size || String(item.runId) === process.env.GITHUB_RUN_ID)) continue
       try {
-        writeFileSync(zip, api('/artifacts/' + item.id + '/zip'), { mode: 0o600 })
-        const file = execFileSync('unzip', ['-p', zip, 'fiber-check-' + run.id + '-' + attempt + '.enc'], {
-          timeout: 3000, maxBuffer: 8_000_000, stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: process.env.PATH },
-        })
-        const previous = openReport(file, key)
+        const previous = client.read(item)
         if (compare) compareNodeStatus(report, previous)
         lookup.apply(previous)
       } catch {
         continue
       } finally {
         if (compare) baseline = undefined
-        rmSync(zip, { force: true })
       }
     }
-    if (artifacts.length < 100) break
+    if (!hasMore) break
   }
   console.log('Discord 已匹配历史 TLC ' + (total - lookup.pending.size) + '/' + total)
 }

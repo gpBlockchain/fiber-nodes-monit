@@ -146,9 +146,11 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
 
 ### GitHub Actions 与 Discord
 
-[巡检工作流](.github/workflows/fiber-tlc-inspection.yml) 每 4 小时运行一次，也可手动触发。[配置方法](README.md#github-actions-巡检与-discord-通知)中列出各个 Secret 名称。安装依赖时不注入这些值。巡检步骤只接收节点和 CKB 配置，运行 `check --fail-on warning --evidence`，将 JSON 写到 `RUNNER_TEMP` 下的私有临时文件。
+[巡检工作流](.github/workflows/fiber-tlc-inspection.yml) 每 4 小时运行一次，也可手动触发。[配置方法](README.md#github-actions-巡检与-discord-通知)中列出各个 Secret 名称。安装依赖时不注入这些值。巡检步骤接收节点、CKB 配置和私有余额缓存路径，运行 `check --fail-on warning --evidence`，将 JSON 写到 `RUNNER_TEMP` 下的私有临时文件。
 
-归档步骤仅接收独立的 32 字节密钥，使用 gzip 和 AES-256-GCM 加密每次快照。文件依次包含版本头、随机 12 字节 nonce、16 字节认证标签和密文。仅上传本次加密文件，保留 30 天。离线 `history` 命令在认证通过后才解压。历史快照不参与当次风险降级。
+归档步骤先用 gzip 压缩每次快照，再用独立的 32 字节密钥进行 AES-256-GCM 加密。文件依次包含版本头、随机 12 字节 nonce、16 字节认证标签和密文。仅上传本次加密文件，保留 30 天。离线 `history` 命令在认证通过后才解压。
+
+在 main 上，`cli/restoreBalances.ts` 在节点巡检前用 Actions 只读权限和归档密钥恢复上一份完整报告的余额样本。对仍未核实、出站通道已结算的退款，额外按出站到期时间前后 16 小时选取最多 12 个归档，限时 60 秒。只读取最近 30 天的归档。余额缓存写入权限 0600 的临时文件，巡检退出时删除。节点步骤不接收归档密钥。恢复失败时继续检查并保留未核实退款的告警。
 
 通知步骤使用 `!cancelled()`，巡检返回非零退出码后仍执行。Node.js 24 直接运行 `cli/discord.ts`，读取并删除临时报告。消息按完整 Payment Hash 合并问题，使用 `cli/discordPayments.ts` 显示两端 TLC 状态及链上结果。跨节点连线要求双方互指、链与通道一致、资金来源 outpoint 和 TLC 编号一致，且前后关系唯一。无法唯一拼接时分别展示。仅待核实不提醒用户。收付不一致优先展示，资金风险、巡检不完整、执行或归档异常每轮均提醒指定用户。每条最多 2,000 字符，在明细之间分页，仅首条允许提醒。
 
@@ -158,7 +160,7 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
 
 工作流记录 CLI 原始退出码。退出码 4 由通知步骤比对历史后决定是否让工作流失败，其他非零码直接失败。Discord 全部分页投递完成才写出 `alert`。需要提醒或缺少投递结果时工作流失败。
 
-归档步骤先加密本轮快照，再用 `cli/discordHistory.ts` 补充通知。脚本通过 `actions: read` 和 GitHub CLI 从新到旧查看最近两页归档，每页 100 项，仅使用 main 的加密巡检文件，查找时间预算为 75 秒。按完整 Payment Hash、节点、链、方向、通道、funding outpoint、TLC 编号与反向转发引用核实历史记录。匹配结果仅写入临时报告，历史字段不进入新归档，不参与风险判定。历史不可用时仍发送本轮结果。通知步骤不接收归档密钥或节点令牌。
+归档步骤先加密本轮快照，再用 `cli/discordHistory.ts` 补充通知。脚本通过 `actions: read` 和 GitHub CLI 从新到旧查看最近两页归档，每页 100 项，仅使用 main 的加密巡检文件，查找时间预算为 75 秒。按完整 Payment Hash、节点、链、方向、通道、funding outpoint、TLC 编号与反向转发引用核实历史记录。匹配结果仅写入临时报告，查空后的展示字段不进入新归档，不参与风险判定。历史不可用时仍发送本轮结果。通知步骤不接收归档密钥或节点令牌。
 
 配对转发仅在两端都满足以下条件时判定为 `cooperativeClosed`。两个独立通道均为 `Closed` 且仅带 `COOPERATIVE` 标志，两侧 TLC 均确认移除且两条通道的收发 TLC 锁定余额均为零。本次扫描还须确认两笔 funding 均已由协商关闭交易花费。该结论不推断收款或退款，单侧收付结果仍保留 `unknown`。
 
@@ -177,6 +179,10 @@ CKB 链交互与 **LN commitment** 解析 / 追踪：
 `removedDownstreamPath` 从已确认链上超时退款的入站开始，逐跳核对本次扫描可见的下游转发。每跳的入站金额不得低于出站，入站到期更晚，资产类别一致。下游 TLC 必须处于 `RemoveAckConfirmed`，通道为 `ChannelReady`，本轮确认 funding 存活。各方向相关的锁定余额须与其他支付的活动 TLC 金额之和相等，共享通道两侧须一致。已监控对端缺少对应记录、重复路径、数据不完整或同链同哈希已有出站付款凭据时，不应用该提示。
 
 整条可见路径通过后，首跳标为 `upstreamRefundRemoved`，后续跳标为 `downstreamRemoved`，级别均为 `info`。后续跳的 `refundOrigin` 指向首跳的上游退款交易。保留每笔链下 TLC 的实际收付结果为 `unknown`。网页和 Discord 通过 `counts.upstreamRefundRemovedPayments` 按 Payment Hash 计一次提示，不加入 `findings`。此判定使用当前快照和链上凭据，不依赖历史通道余额变化。
+
+当下游已强关，`upstreamRefundSettled` 单独核对直接出站 CKB。使用节点名称、链、funding outpoint、通道 ID、完整 Payment Hash、出站 TLC ID、金额、到期时间和反向引用匹配同一笔转发。`balanceHistory` 在 30 天内保留最后一次 `Committed` 与第一次 `RemoveAckConfirmed` 的就绪通道快照，两次 funding 均须存活。要求出站锁定从整笔金额降至零、入站锁定为零、双方余额与当前记录一致，并且移除早于强关。
+
+`balanceClaims` 要求完整结算路径无 HTLC、无撤销、无剩余 Cell。根据强关发起方映射双方余额，逐步核对 Witness 中余额和领取金额，双方各领取一次。按 shannon 精确比较，双方领取额与各自通道余额的差额须为相同的正整数 CKB 预留额。该检查使用扣除交易费前的名义余额。额外同链同哈希 TLC、未结锁定、原像领取或证据冲突均阻止降级。核对通过后 `settledBalance` 记录两次快照时间、双方余额、领取金额和本方领取交易，不生成单笔 TLC 的退款凭据。
 
 若末端出站记录被清理，`buildPaymentGroups` 会先判定单侧的 `tlcLookupEmpty`，再关联跨节点退款。末端中转节点须仍有唯一匹配、已确认移除的入站 TLC。所引用的出站通道须独立、就绪且 funding 存活，不能有其他节点视图或受监控对端。出站锁定余额必须存在，并与其他支付的活动 TLC 之和一致。通过时首跳保留 `upstreamRefundRemoved`，末端保留 `tlcLookupEmpty` 和 `outbound: null`，并通过 `refundOrigin` 引用首跳退款。此类末端不重复计入 `counts.emptyTlcPayments`。未查询到通道、RPC 失败、余额不符和付款凭据仍按原规则处理。
 

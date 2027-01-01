@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { CommitmentSettlementReport } from '../src/lib/ckb'
+import { observeBalances, type BalanceSample } from '../src/lib/tlcBalances'
 import { inspectTlcSafety } from '../src/lib/tlcInspection'
 import {
   CLAIM_GRACE_MS, WARNING_LEAD_MS, assessForceClose, assessTlc, autoOnchainChannels, buildMonitoredChannel,
@@ -1302,5 +1303,119 @@ test('a shared hash cannot suppress a warning for a different, stale, active or 
     const p = twoRelays()
     change(p)
     assert.equal(p.read().route.verdict, 'upstreamRefund', change.toString())
+  }
+})
+
+function settledWithBalanceHistory() {
+  const { inbound, outbound, channels, upstream } = settledForward('htlcTimeout', 'htlcTimeout')
+  const hash = (n: number) => '0x' + String(n).repeat(64)
+  const chainHash = hash(1)
+  inbound.channelId = outbound.tlcs[0].forwardingChannelId = hash(2)
+  outbound.channelId = inbound.tlcs[0].forwardingChannelId = hash(3)
+  inbound.chainHash = outbound.chainHash = chainHash
+  upstream.steps[0].txHash = hash(4)
+  const node = { nodeId: 'observer', nodeName: 'observer', ok: true, error: null, chainHash, channelCount: 2 }
+  const scan = { nodes: [node], channels, scannedAt: now }
+  const local = 9007199254740993n, remote = 7000000000n, reserve = 10000000000n
+  outbound.localBalance = local.toString()
+  outbound.remoteBalance = remote.toString()
+  outbound.receivedTlcBalance = '0'
+  const live: CommitmentSettlementReport = { ...upstream, status: 'fundingLive', steps: [], commitmentTxHash: null }
+  const checks = { [checkKeyOf(inbound)!]: check(upstream), [checkKeyOf(outbound)!]: check(live) }
+  const history: BalanceSample[] = []
+  function read() {
+    const data = buildTlcMonitorData(scan, checks, now, windowMs, history)
+    return { route: data.payments[0].routes[0], inspection: inspectTlcSafety(scan, checks, data), data }
+  }
+  outbound.phase = 'offchain'
+  outbound.offeredTlcBalance = outbound.tlcs[0].amount
+  history.push(...observeBalances(read().data.payments, now - 6 * 3600000))
+  outbound.offeredTlcBalance = '0x0'
+  outbound.tlcs[0].progress = 'removed'
+  outbound.tlcs[0].code = 'RemoveAckConfirmed'
+  history.push(...observeBalances(read().data.payments, now - 4 * 3600000))
+  outbound.phase = 'settled'
+  const first = { txHash: hash(5), timestamp: now - 2000, parsed: true, revocation: false,
+    htlcs: [], localAmount: String(local + reserve), remoteAmount: String(remote + reserve) }
+  const close: CommitmentSettlementReport = {
+    ...upstream, commitmentTimestamp: now - 3600000, steps: [
+      { ...first, unlocks: [{ kind: 'remoteBalance', amount: first.remoteAmount, htlc: null }] },
+      { ...first, txHash: hash(6), timestamp: now - 1000, remoteAmount: '0',
+        unlocks: [{ kind: 'localBalance', amount: first.localAmount, htlc: null }] },
+    ],
+  }
+  checks[checkKeyOf(outbound)!] = check(close)
+  return { read, scan, history, close, outbound, inbound, upstream, checks }
+}
+
+test('a verified refund and balanced force close retain both observation times and the balance claim, never a TLC receipt', () => {
+  const p = settledWithBalanceHistory()
+  const { route, inspection } = p.read()
+  assert.equal(route.verdict, 'upstreamRefundSettled')
+  assert.equal(route.severity, 'info')
+  assert.equal(inspection.verdict, 'clear')
+  assert.equal(inspection.counts.upstreamRefundSettledPayments, 1)
+  assert.equal(route.settledBalance?.committedAtMs, p.history[0].scannedAtMs)
+  assert.equal(route.settledBalance?.removedAtMs, p.history[1].scannedAtMs)
+  assert.equal(route.settledBalance?.localClaimTxHash, p.close.steps[1].txHash)
+  assert.equal(route.settledBalance?.localBalance, '9007199254740993')
+  assert.equal(settlementOutcome(route.outbound!), 'unknown')
+  assert.equal(route.outbound?.assessment.settledTxHash, null)
+  p.outbound.initiator = 'local'
+  assert.equal(p.read().route.verdict, 'upstreamRefund')
+  for (const step of p.close.steps) {
+    ;[step.localAmount, step.remoteAmount] = [step.remoteAmount, step.localAmount]
+    step.unlocks[0].kind = step.unlocks[0].kind === 'localBalance' ? 'remoteBalance' : 'localBalance'
+  }
+  assert.equal(p.read().route.verdict, 'upstreamRefundSettled')
+})
+
+test('a closed channel cannot clear a refunded forward with missing, inconsistent or ambiguous evidence', () => {
+  const cases: ((p: ReturnType<typeof settledWithBalanceHistory>) => void)[] = [
+    p => { p.history.pop() },
+    p => { p.history.shift() },
+    p => { p.history.push({ ...p.history[0], local: '1' }) },
+    p => { p.history[1].key = 'another-payment' },
+    p => { p.history[0].scannedAtMs -= 31 * 86400000 },
+    p => { p.history[1].scannedAtMs = p.history[0].scannedAtMs },
+    p => { p.history[1].scannedAtMs = now - 100 },
+    p => { p.history[1].local = '9007199254740992' },
+    p => { p.history[0].remote = '1' },
+    p => { p.history[0].offered = '1' },
+    p => { p.history[1].received = '1' },
+    p => { p.outbound.localBalance = '9007199254740992' },
+    p => { p.outbound.offeredTlcBalance = '1' },
+    p => { p.outbound.tlcs[0].expiryMs! += 1 },
+    p => { p.outbound.tlcs[0].code = 'RemoteRemoved' },
+    p => { p.outbound.isUdt = true },
+    p => { p.outbound.initiator = null },
+    p => { p.outbound.phase = 'settling' },
+    p => { p.checks[checkKeyOf(p.outbound)!].checkedAt-- },
+    p => { p.upstream.truncated = true },
+    p => { p.close.truncated = true },
+    p => { p.close.steps[0].revocation = true },
+    p => { p.close.steps[1].timestamp = null },
+    p => { p.close.steps[0].parsed = false },
+    p => { p.close.commitmentTxStatus = 'pending' },
+    p => { p.close.remaining = { localAmount: '0', remoteAmount: '0', htlcs: [] } },
+    p => { p.close.steps[0].htlcs.push(p.upstream.steps[0].htlcs[0]) },
+    p => { p.close.steps[1].unlocks[0].kind = 'htlcPreimage' },
+    p => {
+      const previous = structuredClone(p.upstream)
+      previous.steps[0].unlocks[0].kind = 'htlcPreimage'
+      p.checks[p.inbound.chainHash + '|other:0'] = check(previous)
+    },
+    p => { p.close.steps.pop() },
+    p => { p.close.steps[0].unlocks[0].amount = '5' },
+    p => { p.close.steps[0].remoteAmount = p.close.steps[0].unlocks[0].amount = '17000000001' },
+    p => { p.scan.nodes[0].ok = false },
+  ]
+  for (const mutate of cases) {
+    const p = settledWithBalanceHistory()
+    mutate(p)
+    const { inspection, route } = p.read()
+    assert.equal(route.verdict, 'upstreamRefund', mutate.toString())
+    assert.equal(inspection.counts.upstreamRefundSettledPayments, 0, mutate.toString())
+    assert.ok(inspection.nodes[0].findings.some(f => f.reason === 'upstreamRefund'), mutate.toString())
   }
 })
