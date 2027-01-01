@@ -23,7 +23,7 @@ const testToken = 'test-only-no-output'
 async function invoke(args: string[], input = '', env: Record<string, string> = {}) {
   const child = spawn(process.execPath, [cli, ...args], {
     env: {
-      ...process.env, FIBER_RPC_URL: '', FIBER_RPC_TOKEN: '', FIBER_NODES_JSON: '', FIBER_CKB_RPC_URL: '', ...env,
+      ...process.env, FIBER_RPC_URL: '', FIBER_RPC_TOKEN: '', FIBER_NODES_JSON: '', FIBER_CKB_RPC_URL: '', FIBER_BALANCE_CACHE: '', ...env,
     },
     timeout: 15000,
   })
@@ -76,8 +76,16 @@ function fixture() {
   return { channels, transactions, spends }
 }
 
-async function mockRpc(t: TestContext, snapshot?: { channels: unknown[]; peers?: unknown[]; cooperative?: boolean; liveFunding?: string }) {
+async function mockRpc(t: TestContext, snapshot?: {
+  channels: unknown[]; peers?: unknown[]; cooperative?: boolean; liveFunding?: string; balanceCloseAt?: number
+}) {
   const { channels, transactions, spends } = fixture()
+  if (snapshot?.balanceCloseAt) {
+    const tx = transactions.get(hash(32)) as { transaction: { witnesses: string[] } }
+    tx.transaction.witnesses = ['0x' + '00'.repeat(16) + '0200' +
+      '00'.repeat(20) + le(10000000000 + 0x456, 16) + '00'.repeat(20) + le(10000000000 + 0x123, 16) +
+      'fe00' + '00'.repeat(65) + 'ff00' + '00'.repeat(65)]
+  }
   if (snapshot?.cooperative) {
     for (const [i, args] of [...spends.keys()].entries()) {
       const closing = hash(21 + i)
@@ -110,7 +118,7 @@ async function mockRpc(t: TestContext, snapshot?: { channels: unknown[]; peers?:
         result = { status: live ? 'live' : 'dead' }
         break
       }
-      case 'get_header': result = { timestamp: hex(1699999000000) }; break
+      case 'get_header': result = { timestamp: hex(snapshot?.balanceCloseAt ?? 1699999000000) }; break
       case 'get_transaction': result = transactions.get(params[0]); break
       case 'get_transactions': result = { objects: [{ io_type: 'input', tx_hash: spends.get(params[0].script.args) }] }; break
     }
@@ -867,4 +875,59 @@ test('CLI invoices paginates across empty pages, enforces auth isolation and rep
   assert.equal(partial.result.nodeErrors[0].node, 'bad')
   assert.equal(partial.result.nodeErrors[0].error, 'list_invoices: RPC error -32601')
   assert.ok(!JSON.stringify(partial.result).includes(url))
+})
+
+test('encrypted history reconciles a later force close, preserving the unknown off-chain outcome and real payout alerts', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'fiber-balances-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const [up] = fixture().channels
+  const down = openChannels()[1]
+  down.enabled = true
+  down.received_tlc_balance = '0'
+  down.offered_tlc_balance = down.pending_tlcs[0].amount
+  const live = await mockRpc(t, { channels: [up, down], peers: [{ pubkey: down.pubkey }], liveFunding: hash(12) })
+  const args = (url: string) => ['check', '--fail-on', 'warning', '--evidence', '--node', 'relay=' + url, '--ckb-rpc', url + '/ckb']
+  const key = '32'.repeat(32)
+  const now = Date.now()
+  for (const n of [1, 2]) {
+    if (n === 2) {
+      down.pending_tlcs[0].status = { Outbound: 'RemoveAckConfirmed' }
+      down.offered_tlc_balance = '0'
+    }
+    const { result } = await invoke(args(live.url))
+    assert.equal(result.status, 'complete')
+    assert.equal(result.balanceHistory.length, 1)
+    delete result.balanceHistory
+    result.scannedAtMs = now - (4 - n) * 3600000
+    await writeFile(join(dir, 'fiber-check-' + n + '-1.enc'), sealReport(JSON.stringify(result), key))
+  }
+  const history = await invoke(['history', dir, '--balances'], '', { FIBER_HISTORY_KEY: key })
+  assert.equal(history.result.balanceHistory.length, 2)
+  const file = join(dir, 'balances.json')
+  const env = { FIBER_BALANCE_CACHE: file }
+  const closed = { ...down, state: fixture().channels[1].state, shutdown_transaction_hash: hash(22) }
+  const rpc = await mockRpc(t, { channels: [up, closed], peers: [], liveFunding: hash(99), balanceCloseAt: now - 3600000 })
+  const missing = await invoke(args(rpc.url), '', env)
+  assert.equal(missing.code, 4)
+  assert.equal(missing.result.payments[0].routes[0].verdict, 'upstreamRefund')
+  await writeFile(file, JSON.stringify(history.result))
+  const { result, code } = await invoke(args(rpc.url), '', env)
+  assert.equal(code, 0)
+  assert.equal(result.counts.upstreamRefundSettledPayments, 1)
+  assert.equal(result.balanceHistory.length, 2)
+  const route = result.payments[0].routes[0]
+  assert.equal(route.verdict, 'upstreamRefundSettled')
+  assert.equal(route.outbound.onchain.outcome, 'unknown')
+  assert.equal(route.settledBalance.localClaimTxHash, hash(32))
+  const note = await buildNotification(JSON.stringify(result), { CHECK_EXIT_CODE: '0', CHECK_OUTCOME: 'success' })
+  assert.equal(note.alert, false)
+  assert.match(note.content, /通道已结算，未发现资金损失 1 笔/)
+  assert.doesNotMatch(note.content, /<@/)
+  const payout = await mockRpc(t, { channels: [up, closed], peers: [], liveFunding: hash(99) })
+  const loss = await invoke(args(payout.url), '', env)
+  assert.equal(loss.code, 4)
+  assert.equal(loss.result.counts.possibleLoss, 1)
+  assert.equal(loss.result.counts.upstreamRefundSettledPayments, 0)
+  const alert = await buildNotification(JSON.stringify(loss.result), { CHECK_EXIT_CODE: '4', CHECK_OUTCOME: 'success' })
+  assert.ok(alert.alert && alert.content.includes('<@802020984097734656>'))
 })

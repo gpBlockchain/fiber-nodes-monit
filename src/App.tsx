@@ -6,6 +6,7 @@ import { loadNodes, saveNodes, type MonitoredNode } from './lib/storage'
 import { callFiberRpc } from './lib/rpc'
 import { checkFunding, fetchNodeSummary, runWithConcurrency, scanTlcNodes, type NodeSummary } from './lib/monitorScan'
 import { inspectTlcSafety, type TlcInspection } from './lib/tlcInspection'
+import { compactBalances, observeBalances, parseBalanceCache, type BalanceSample } from './lib/tlcBalances'
 import { addressPresenceInTrace, buildTraceEvidence, matchChannelToTrace, type AddressPresence } from './lib/traceAssociation'
 import { loadLang, saveLang, translations, I18nContext, useT, type Lang, type Translations } from './lib/i18n'
 import PaymentFlows from './components/PaymentFlows'
@@ -1279,6 +1280,8 @@ function App() {
     total: 0,
   })
   const [tlcChecks, setTlcChecks] = useState<Record<string, OnchainCheck>>({})
+  const [tlcBalances, setTlcBalances] = useState<BalanceSample[]>([])
+  const observedBalances = useRef<BalanceSample[]>([])
   const [tlcCustomCkbRpcUrl, setTlcCustomCkbRpcUrl] = useState('')
   const [tlcNow, setTlcNow] = useState(0)
   const [tlcCheckingCount, setTlcCheckingCount] = useState(0)
@@ -1329,6 +1332,7 @@ function App() {
         }))
       })
       await runTlcOnchainChecks(scan.channels, true)
+      setTlcBalances(observedBalances.current)
       setTlcScan(scan)
       setTlcScanState({ status: 'done', inspection })
     } catch (err) {
@@ -1364,14 +1368,20 @@ function App() {
 
   const tlcWindowMs = tlcSettings.safetyWindowMinutes * 60_000
   const tlcData = useMemo(
-    () => (tlcScan ? buildTlcMonitorData(tlcScan, tlcChecks, tlcNow, tlcWindowMs) : null),
-    [tlcScan, tlcChecks, tlcNow, tlcWindowMs],
+    () => (tlcScan ? buildTlcMonitorData(tlcScan, tlcChecks, tlcNow, tlcWindowMs, tlcBalances) : null),
+    [tlcScan, tlcChecks, tlcNow, tlcWindowMs, tlcBalances],
   )
   const tlcInspection = useMemo(() => {
     if (tlcScanState.status !== 'done' || !tlcScan || !tlcData || tlcCheckingCount) return null
     if (nodes.length !== tlcScan.nodes.length || nodes.some((n, i) => n.id !== tlcScan.nodes[i].nodeId)) return null
     return inspectTlcSafety(tlcScan, tlcChecks, tlcData)
   }, [tlcScanState, tlcScan, tlcData, tlcCheckingCount, nodes, tlcChecks])
+  useEffect(() => {
+    if (!tlcScan || !tlcData || !tlcInspection?.complete) return
+    observedBalances.current = compactBalances([
+      ...tlcBalances, ...observeBalances(tlcData.payments, tlcScan.scannedAt),
+    ], tlcScan.scannedAt)
+  }, [tlcScan, tlcData, tlcInspection, tlcBalances])
   const tlcDangerCount = tlcData?.counts.danger ?? 0
 
   useEffect(() => {
@@ -3736,6 +3746,11 @@ function App() {
         {viewMode === 'tlcMonitor' ? (
           <TlcMonitorView
             nodesCount={nodes.length}
+            onImportBalances={samples => {
+              const merged = compactBalances([...observedBalances.current, ...samples], Date.now())
+              observedBalances.current = merged
+              setTlcBalances(merged)
+            }}
             scan={tlcScan}
             data={tlcData}
             inspection={tlcInspection}
@@ -5246,6 +5261,7 @@ function ForceCloseMonitorRow({
 
 function TlcMonitorView({
   nodesCount,
+  onImportBalances,
   scan,
   data,
   inspection,
@@ -5263,6 +5279,7 @@ function TlcMonitorView({
   onTrace,
 }: {
   nodesCount: number
+  onImportBalances: (samples: BalanceSample[]) => void
   scan: TlcMonitorScan | null
   data: TlcMonitorData | null
   inspection: TlcInspection | null
@@ -5285,6 +5302,8 @@ function TlcMonitorView({
   const [fcFilter, setFcFilter] = useState<ForceCloseRowFilter>('open')
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
   const [windowDraft, setWindowDraft] = useState(() => String(settings.safetyWindowMinutes))
+  const [importCount, setImportCount] = useState<number | null>(null)
+  const balanceFile = useRef<HTMLInputElement>(null)
 
   const tlcRows = useMemo(() => filterTlcRows(data?.tlcRows ?? [], tlcFilter), [data, tlcFilter])
   const fcRows = useMemo(
@@ -5403,6 +5422,24 @@ function TlcMonitorView({
             <div>{t.inspection.hint}</div>
             <div>{t.tlcMonitorHint} {t.flow.explanation}</div>
             <div>{t.tlcThresholdNote(settings.safetyWindowMinutes, WARNING_LEAD_MS / 60_000, CLAIM_GRACE_MS / 60_000)}</div>
+            <div>{t.flow.balanceImportHint}</div>
+            <div>
+              <input ref={balanceFile} hidden type="file" accept=".json,application/json" onChange={async e => {
+                const file = e.target.files?.[0]
+                if (!file) return
+                e.target.value = ''
+                try {
+                  const samples = parseBalanceCache(await file.text(), Date.now())
+                  onImportBalances(samples)
+                  setImportCount(samples.length)
+                } catch {
+                  setImportCount(-1)
+                }
+              }} />
+              <button className="btn btnGhost" style={SMALL_BUTTON_STYLE} disabled={scanning || !!checkingCount}
+                onClick={() => balanceFile.current?.click()}>{t.flow.importBalances}</button>
+              <span role="status">{importCount == null ? '' : ' ' + t.flow.balanceImportResult(importCount)}</span>
+            </div>
           </details>
           {scanning && !checkingCount ? (
             <div>

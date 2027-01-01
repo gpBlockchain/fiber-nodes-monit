@@ -1,4 +1,6 @@
+import { readFileSync } from 'node:fs'
 import { formatChannelAmount } from '../src/lib/ckb'
+import { compactBalances, observeBalances, parseBalanceCache } from '../src/lib/tlcBalances'
 import {
   INVOICE_STATUSES,
   buildListInvoicesParams,
@@ -75,6 +77,7 @@ function payment(group: PaymentGroup) {
       severity: route.severity, verdict: route.verdict, expiryDeltaMs: route.expiryDeltaMs,
       nextHopRefund: route.nextHopRefund,
       refundOrigin: route.refundOrigin,
+      settledBalance: route.settledBalance,
       upstreamChannel: routeChannel(route.upstreamChannel, route.outbound),
       downstreamChannel: routeChannel(route.downstreamChannel, route.inbound),
       inbound: leg(route.inbound), outbound: leg(route.outbound),
@@ -131,6 +134,16 @@ function result<T extends object>(options: Options, scannedAt: number, failed: n
   return {
     exitCode,
     output: { schemaVersion: 1, command: options.command, status, scannedAtMs: scannedAt, ...data },
+  }
+}
+
+function loadBalances(scannedAtMs: number) {
+  const path = process.env.FIBER_BALANCE_CACHE
+  if (!path) return []
+  try {
+    return parseBalanceCache(readFileSync(path, 'utf8'), scannedAtMs)
+  } catch {
+    return []
   }
 }
 
@@ -220,7 +233,8 @@ export async function run(options: Options) {
   const scan = await scanTlcNodes(options.nodes, new Map(), undefined, rpc, options.hash)
   const { checks, coverage } = await checkChannels(scan.channels, options)
   const assessedAtMs = Date.now()
-  const data = buildTlcMonitorData(scan, checks, assessedAtMs, options.windowMinutes * 60_000)
+  const history = loadBalances(scan.scannedAt)
+  const data = buildTlcMonitorData(scan, checks, assessedAtMs, options.windowMinutes * 60_000, history)
   const failed = scan.nodes.filter(n => !n.ok)
   const peerErrors = scan.nodes.filter(n => n.peerError).map(n => ({ node: n.nodeName, error: n.peerError }))
   if (options.command === 'check') {
@@ -233,6 +247,9 @@ export async function run(options: Options) {
         ...n, findingCount: n.findings.length, findings: options.summary ? undefined : n.findings,
       })),
       payments: options.evidence ? data.payments.map(payment) : undefined,
+      balanceHistory: options.evidence ? compactBalances([
+        ...history, ...inspection.complete ? observeBalances(data.payments, scan.scannedAt) : [],
+      ], scan.scannedAt) : undefined,
       forceCloses: options.evidence ? data.forceCloseRows.map(forceClose) : undefined,
       onchain: coverage, nodeErrors: failed.map(n => ({ node: n.nodeName, error: n.error })), peerErrors,
     })

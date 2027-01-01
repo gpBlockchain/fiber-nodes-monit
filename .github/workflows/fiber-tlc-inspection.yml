@@ -31,10 +31,20 @@ jobs:
         timeout-minutes: 5
         run: npm ci --include=dev --ignore-scripts --no-audit --no-fund
 
+      - name: 恢复已加密的 TLC 余额记录
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          FIBER_HISTORY_KEY: ${{ secrets.FIBER_HISTORY_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: node cli/restoreBalances.ts
+
       - name: 巡检节点、转发 TLC 和强关通道
         id: check
         timeout-minutes: 18
         env:
+          FIBER_BALANCE_CACHE: ${{ runner.temp }}/fiber-balances.json
           FIBER_NODES_JSON: ${{ secrets.FIBER_NODES_JSON }}
           FIBER_NODE_TOKEN_1: ${{ secrets.FIBER_NODE_TOKEN_1 }}
           FIBER_NODE_TOKEN_2: ${{ secrets.FIBER_NODE_TOKEN_2 }}
@@ -44,6 +54,7 @@ jobs:
           FIBER_CKB_RPC_URL: ${{ secrets.FIBER_CKB_RPC_URL }}
         run: |
           umask 077
+          trap 'rm -f "$FIBER_BALANCE_CACHE"' EXIT
           code=0
           ./fiber-monitor check --fail-on warning --evidence > "$RUNNER_TEMP/fiber-check.json" || code=$?
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"

@@ -1,5 +1,6 @@
 import type { CommitmentHtlc, CommitmentSettlementReport } from './ckb'
 import { formatJson, hexToNumberMaybe } from './format.ts'
+import { compactBalances, outboundBalanceKey, type BalanceSample } from './tlcBalances.ts'
 
 export type TlcSeverity = 'danger' | 'warning' | 'info' | 'ok'
 
@@ -321,7 +322,7 @@ export function isInformationalDisconnect(assessment: TlcAssessment) {
 
 type ForwardingEvidence =
   | { outcome: 'paid' | 'refunded' | 'forwardingEnded'; txHash: string; amount: string; isUdt: boolean }
-  | { outcome: 'offchainCompleted' | 'endsRefunded' | 'upstreamRefundRemoved' | 'downstreamRemoved' }
+  | { outcome: 'offchainCompleted' | 'endsRefunded' | 'upstreamRefundRemoved' | 'upstreamRefundSettled' | 'downstreamRemoved' }
   | { outcome: 'pending' | 'locked' | 'removed' | 'awaitingTrace' | 'checkFailed' | 'unmatched' | 'tlcLookupEmpty' | 'unproven' }
 
 type Leg = { channel: MonitoredChannel; tlc: MonitoredTlc }
@@ -923,7 +924,7 @@ export type TlcRow = Leg & { assessment: TlcAssessment; check: OnchainCheck | nu
 export type PaymentVerdict =
   | 'mismatch' | 'paidUnverified' | 'upstreamRefund' | 'bothClaimed' | 'bothRefunded'
   | 'nextHopRefund' | 'endsRefunded' | 'cooperativeClosed' | 'offchainCompleted' | 'forwardingEnded' | 'tlcLookupEmpty'
-  | 'upstreamRefundRemoved' | 'downstreamRemoved'
+  | 'upstreamRefundRemoved' | 'upstreamRefundSettled' | 'downstreamRemoved'
   | 'outboundRefund' | 'received' | 'pending' | 'unverified' | 'unmatched' | 'outboundRemoved'
   | 'inboundOnly' | 'outboundOnly' | 'unknown'
 
@@ -938,6 +939,10 @@ export type PaymentRoute = {
   expiryDeltaMs: number | null
   nextHopRefund?: { node: string; channelId: string; txHash: string }
   refundOrigin?: { node: string; channelId: string; txHash: string }
+  settledBalance?: {
+    committedAtMs: number; removedAtMs: number; localBalance: string; remoteBalance: string
+    localClaim: string; remoteClaim: string; localClaimTxHash: string
+  }
 }
 
 export type RouteChannel = {
@@ -1181,14 +1186,106 @@ function removedDownstreamPath(
   return null
 }
 
+function balanceClaims(row: TlcRow, scannedAt: number) {
+  const report = row.check?.report
+  const own = ourWitnessBalanceKind(row.channel.initiator)
+  if (!own || !freshTrace(row.check, scannedAt) || report?.status !== 'settled' || report.liveCell ||
+      report.remaining || report.commitmentTxStatus !== 'committed' || !validHash(report.commitmentTxHash ?? '') ||
+      !report.commitmentTimestamp || !Number.isSafeInteger(report.commitmentTimestamp) || !report.steps.length) return null
+  const first = report.steps[0]
+  let local = toBigInt(first.localAmount)
+  let remote = toBigInt(first.remoteAmount)
+  if (local == null || remote == null || local <= 0n || remote <= 0n) return null
+  const localClaim = own === 'localBalance' ? local : remote
+  const remoteClaim = own === 'localBalance' ? remote : local
+  let localClaimTxHash = ''
+  let lastTimestamp = report.commitmentTimestamp
+  for (const step of report.steps) {
+    if (!step.timestamp || !Number.isSafeInteger(step.timestamp) || step.timestamp < lastTimestamp ||
+        step.htlcs.length || !step.unlocks.length || !validHash(step.txHash) ||
+        toBigInt(step.localAmount) !== local || toBigInt(step.remoteAmount) !== remote) return null
+    lastTimestamp = step.timestamp
+    for (const unlock of step.unlocks) {
+      if (unlock.htlc) return null
+      if (unlock.kind === 'localBalance' && local > 0n && toBigInt(unlock.amount) === local) local = 0n
+      else if (unlock.kind === 'remoteBalance' && remote > 0n && toBigInt(unlock.amount) === remote) remote = 0n
+      else return null
+      if (unlock.kind === own) localClaimTxHash = step.txHash
+    }
+  }
+  if (local || remote || !localClaimTxHash) return null
+  return { localClaim, remoteClaim, localClaimTxHash, closedAt: report.commitmentTimestamp }
+}
+
+function settledRefundBalance(
+  inbound: TlcRow, outbound: TlcRow, group: PaymentGroup, scan: TlcMonitorScan, history: BalanceSample[],
+  checks: Record<string, OnchainCheck>,
+): PaymentRoute['settledBalance'] {
+  const { channel, tlc } = outbound
+  if (channel.phase !== 'settled' || channel.isUdt || tlc.code !== 'RemoveAckConfirmed' || tlc.progress !== 'removed' ||
+      !isForceClosePhase(inbound.channel.phase) || !validHash(inbound.check?.report?.commitmentTxHash ?? '') ||
+      !zeroTlcBalances(channel) || !confirmedTimeout(inbound) || !validHash(inbound.assessment.settledTxHash ?? '') ||
+      !consistentForward(inbound, outbound) || !validTlcData(tlc) || !validTlcData(inbound.tlc) ||
+      !inbound.assessment.resolved || !outbound.assessment.resolved || isAttention(inbound.assessment.severity) ||
+      isAttention(outbound.assessment.severity) || settlementOutcome(outbound) !== 'unknown' ||
+      group.rows.some(row => row !== inbound && row !== outbound && row.channel.chainHash === channel.chainHash) ||
+      scan.nodes.some(n => !n.ok || n.incompleteChannels || n.peerError) ||
+      scan.nodes.filter(n => n.nodeName === channel.nodeName).length !== 1) return
+  const key = outboundBalanceKey(outbound)
+  const funding = checkKeyOf(channel)
+  if (!key || !funding || !channel.chainHash) return
+  const chainPrefix = channel.chainHash.toLowerCase() + '|'
+  const matches = (h: CommitmentHtlc) => group.hash.startsWith(h.paymentHash.toLowerCase())
+  for (const [id, check] of Object.entries(checks)) {
+    if (!id.startsWith(chainPrefix)) continue
+    if (check.report?.remaining?.htlcs.some(matches) || check.report?.steps.some(step =>
+      step.unlocks.some(u => u.kind === 'htlcPreimage' && u.htlc && matches(u.htlc)))) return
+  }
+  const before = history.find(s => s.key === key && s.status === 'Committed')
+  const after = history.find(s => s.key === key && s.status === 'RemoveAckConfirmed')
+  const claims = balanceClaims(outbound, scan.scannedAt)
+  if (!before || !after || !claims || before.scannedAtMs >= after.scannedAtMs ||
+      after.scannedAtMs >= claims.closedAt || claims.closedAt > scan.scannedAt ||
+      BigInt(before.offered) !== BigInt(tlc.amount) || BigInt(before.received) !== 0n ||
+      BigInt(after.offered) !== 0n || BigInt(after.received) !== 0n) return
+  const local = BigInt(before.local)
+  const remote = BigInt(before.remote)
+  if (BigInt(after.local) !== local || BigInt(after.remote) !== remote ||
+      toBigInt(channel.localBalance) !== local || toBigInt(channel.remoteBalance) !== remote) return
+  const peers = otherChannelViews(channel, funding, scan)
+  if (peers.length > 1 || peers.some(peer => peer.phase !== 'settled' ||
+      checkKeyOf(peer) !== funding || peer.channelId !== channel.channelId || peer.isUdt ||
+      !peer.initiator || peer.initiator === channel.initiator ||
+      toBigInt(peer.localBalance) !== remote || toBigInt(peer.remoteBalance) !== local)) return
+  const reserve = claims.localClaim - local
+  if (reserve <= 0n || reserve % 100_000_000n !== 0n || reserve !== claims.remoteClaim - remote) return
+  return {
+    committedAtMs: before.scannedAtMs, removedAtMs: after.scannedAtMs,
+    localBalance: String(local), remoteBalance: String(remote), localClaim: String(claims.localClaim),
+    remoteClaim: String(claims.remoteClaim), localClaimTxHash: claims.localClaimTxHash,
+  }
+}
+
 function correlateRefunds(
   group: PaymentGroup, nodes: Map<string, string>, scan: TlcMonitorScan, byChannel: ReturnType<typeof indexChannels>,
+  history: BalanceSample[], checks: Record<string, OnchainCheck>,
 ) {
   const { scannedAt } = scan
   for (const route of group.routes) {
     const { inbound, outbound } = route
-    if (route.verdict !== 'upstreamRefund' || !inbound || !outbound ||
-        !freshTrace(inbound.check, scannedAt) || !removedOnLiveChannel(outbound, scannedAt)) continue
+    if (route.verdict !== 'upstreamRefund' || !inbound || !outbound || !freshTrace(inbound.check, scannedAt)) continue
+    if (history.length && [inbound, outbound].every(row =>
+        byChannel.get(channelKey(row.channel, row.channel.channelId)) === row.channel)) {
+      const balance = settledRefundBalance(inbound, outbound, group, scan, history, checks)
+      if (balance) {
+        route.settledBalance = balance
+        route.verdict = 'upstreamRefundSettled'
+        route.severity = 'info'
+        inbound.assessment.forwarding = { outcome: route.verdict }
+        continue
+      }
+    }
+    if (!removedOnLiveChannel(outbound, scannedAt)) continue
     const removed = removedDownstreamPath(route, group, nodes, scan, byChannel)
     if (removed && inbound.assessment.settledTxHash) {
       const origin = { node: inbound.channel.nodeName, channelId: inbound.channel.channelId, txHash: inbound.assessment.settledTxHash }
@@ -1273,6 +1370,7 @@ function buildPaymentGroups(
   pairs: Map<MonitoredTlc, Leg | null>,
   scan: TlcMonitorScan,
   checks: Record<string, OnchainCheck>,
+  history: BalanceSample[],
 ): PaymentGroup[] {
   const nodes = new Map(scan.nodes.filter(n => n.ok && !n.incompleteChannels)
     .map(n => [n.nodeId, n.pubkey?.toLowerCase().replace(/^0x/, '') ?? '']))
@@ -1320,7 +1418,7 @@ function buildPaymentGroups(
     if (upstream && downstream) confirmClearedForward(upstream, downstream, scan.scannedAt)
   }
   for (const group of groups.values()) {
-    if (validHash(group.hash)) correlateRefunds(group, nodes, scan, byChannel)
+    if (validHash(group.hash)) correlateRefunds(group, nodes, scan, byChannel, history, checks)
     for (const route of group.routes) {
       const { first, inbound, outbound } = route
       if (route.verdict === 'unverified' && inbound && outbound && nodes.has(first.channel.nodeId) &&
@@ -1419,6 +1517,7 @@ export function buildTlcMonitorData(
   checks: Record<string, OnchainCheck>,
   now: number,
   windowMs: number,
+  history: BalanceSample[] = [],
 ): TlcMonitorData {
   const pairs = pairForwardingLegs(scan.channels)
   const channels = scan.channels.map(channel => {
@@ -1479,7 +1578,7 @@ export function buildTlcMonitorData(
   tlcRows.sort(compareTlcRows)
   forceCloseRows.sort(compareForceCloseRows)
 
-  const payments = buildPaymentGroups(tlcRows, pairs, scan, checks)
+  const payments = buildPaymentGroups(tlcRows, pairs, scan, checks, compactBalances(history, scan.scannedAt))
   const openTlcs = tlcRows.filter((r) => !r.assessment.resolved)
   const tlcOnchain = openTlcs.filter((r) => isOnchainTlcPhase(r.assessment.phase)).length
   const tlcDanger = tlcRows.filter((r) => r.assessment.severity === 'danger').length

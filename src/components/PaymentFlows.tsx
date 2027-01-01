@@ -177,7 +177,7 @@ function LegView({ row, expanded, onTrace, route }: SideProps & { row: TlcRow; r
   const possibleWait = assessment.reasons.includes('possibleTlcWait')
   const onchain = isOnchainTlcPhase(assessment.phase)
   const removalConfirmed = tlc.progress === 'removed' && (route.severity === 'ok' ||
-    route.verdict === 'upstreamRefundRemoved' || route.verdict === 'downstreamRemoved')
+    route.verdict === 'upstreamRefundRemoved' || route.verdict === 'upstreamRefundSettled' || route.verdict === 'downstreamRemoved')
   const reasons = assessment.reasons.map(reason =>
     assessment.forwarding?.outcome === 'paid' && reason.startsWith('inbound') ? t.flow.verifyIncome : t.tlcReasonLabels[reason])
   return (
@@ -280,6 +280,12 @@ function RouteView({ route, expanded, onTrace }: SideProps & { route: PaymentRou
         {expanded && verdict === 'endsRefunded' && <span>{t.flow.endsRefundedNote}</span>}
         {expanded && (verdict === 'upstreamRefundRemoved' || verdict === 'downstreamRemoved') &&
           <span>{t.flow.refundRemovedNote}</span>}
+        {expanded && route.settledBalance && <>
+          <span>{t.flow.refundSettledNote}</span>
+          <span>{t.flow.balanceSnapshots} {new Date(route.settledBalance.committedAtMs).toLocaleString()} → {new Date(route.settledBalance.removedAtMs).toLocaleString()}</span>
+          <span>{t.flow.channelBalance} {formatChannelAmount(route.settledBalance.localBalance, false)} / {formatChannelAmount(route.settledBalance.remoteBalance, false)}</span>
+          <span>{t.flow.balanceClaim} <FlowHash value={route.settledBalance.localClaimTxHash} /></span>
+        </>}
         {expanded && route.refundOrigin && <span>{route.refundOrigin.node} · {t.flow.upstreamRefundTx} <FlowHash value={route.refundOrigin.txHash} /></span>}
         {route.nextHopRefund && <span>{route.nextHopRefund.node} · {t.flow.tx} <FlowHash value={route.nextHopRefund.txHash} /></span>}
         {atRisk && outbound && <b className="flowPaid">{t.flow.atRisk} {formatChannelAmount(outbound.tlc.amount, outbound.channel.isUdt)}</b>}
